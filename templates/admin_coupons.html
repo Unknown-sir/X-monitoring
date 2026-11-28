@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% block title %}مدیریت کدهای تخفیف | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4 anim-fade-up">
+    <div>
+        <h1 class="fw-extrabold m-0" style="font-size: 1.35rem;">
+            <i class="fas fa-ticket text-gold me-1"></i> مدیریت کدهای تخفیف و ظرفیت استفاده
+        </h1>
+        <span class="small text-muted">تعریف کد تخفیف درصدی یا مبلغی با محدوده کاربرد (فقط سرور، فقط ترافیک، یا کل فاکتور) و ظرفیت محدود</span>
+    </div>
+</div>
+
+{% if message %}
+<div class="alert alert-success"><i class="fas fa-check-circle me-1"></i> {{ message }}</div>
+{% endif %}
+{% if error_msg %}
+<div class="alert alert-danger"><i class="fas fa-circle-exclamation me-1"></i> {{ error_msg }}</div>
+{% endif %}
+
+<!-- Create Coupon Form -->
+<div class="card p-4 mb-4 anim-fade-up delay-1">
+    <h3 class="fw-bold mb-3" style="font-size: 1.1rem;"><i class="fas fa-plus-circle text-primary me-1"></i> ثبت کد تخفیف جدید</h3>
+    <form method="POST" action="{{ url_for('admin_coupons_page') }}">
+        <input type="hidden" name="action" value="create">
+        <div class="row g-3 align-items-end">
+            <div class="col-12 col-md-2">
+                <label class="form-label">کد تخفیف (انگلیسی)</label>
+                <input type="text" name="code" class="form-control font-mono text-uppercase" placeholder="IRON20" required>
+            </div>
+            <div class="col-12 col-md-2">
+                <label class="form-label">نوع تخفیف</label>
+                <select name="discount_type" class="form-select">
+                    <option value="percent" selected>درصدی (٪)</option>
+                    <option value="fixed">مبلغ ثابت (تومان)</option>
+                </select>
+            </div>
+            <div class="col-12 col-md-2">
+                <label class="form-label">مقدار (درصد یا تومان)</label>
+                <input type="number" name="discount_value" class="form-control font-mono" placeholder="20" min="1" required>
+            </div>
+            <div class="col-12 col-md-3">
+                <label class="form-label">محدوده کاربرد کد تخفیف</label>
+                <select name="scope" class="form-select">
+                    <option value="server" selected>🖥️ فقط خرید سرور ماهانه</option>
+                    <option value="traffic">⚡ فقط خرید ترافیک اضافه</option>
+                    <option value="all">🌟 کل فاکتور مشتری (سرور + ترافیک)</option>
+                </select>
+            </div>
+            <div class="col-12 col-md-1">
+                <label class="form-label">ظرفیت کل</label>
+                <input type="number" name="max_uses" class="form-control font-mono" value="20" min="1" required>
+            </div>
+            <div class="col-12 col-md-2">
+                <button type="submit" class="btn btn-primary w-100 rounded-pill py-2">
+                    <i class="fas fa-save"></i> ثبت کد تخفیف
+                </button>
+            </div>
+        </div>
+    </form>
+</div>
+
+<!-- Coupons Table -->
+<div class="card overflow-hidden anim-fade-up delay-2">
+    <div class="table-responsive">
+        <table class="table align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>کد</th>
+                    <th>مقدار تخفیف</th>
+                    <th>محدوده کاربرد</th>
+                    <th>تعداد استفاده‌شده</th>
+                    <th>ظرفیت باقی‌مانده</th>
+                    <th>وضعیت</th>
+                    <th class="text-end">عملیات</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for cp in coupons %}
+                <tr>
+                    <td class="font-mono fw-bold text-gold">{{ cp.code }}</td>
+                    <td class="font-mono">
+                        {% if cp.discount_type == 'percent' %}
+                            {{ cp.discount_value }}٪
+                        {% else %}
+                            {{ "{:,}".format(cp.discount_value) }} تومان
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if cp.scope == 'server' %}
+                            <span class="badge bg-primary-subtle">فقط خرید سرور</span>
+                        {% elif cp.scope == 'traffic' %}
+                            <span class="badge bg-info-subtle">فقط ترافیک</span>
+                        {% else %}
+                            <span class="badge bg-purple">کل فاکتور مشتری</span>
+                        {% endif %}
+                    </td>
+                    <td class="font-mono fw-bold text-info">{{ cp.used_count }} بار</td>
+                    <td class="font-mono">
+                        {% if cp.remaining > 0 %}
+                            <span class="text-success fw-bold">{{ cp.remaining }} از {{ cp.max_uses }}</span>
+                        {% else %}
+                            <span class="text-danger fw-bold">تکمیل (0 از {{ cp.max_uses }})</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if cp.active and cp.remaining > 0 %}
+                            <span class="badge bg-success-subtle">فعال</span>
+                        {% elif cp.remaining == 0 %}
+                            <span class="badge bg-warning-subtle">اتمام ظرفیت</span>
+                        {% else %}
+                            <span class="badge bg-danger-subtle">غیرفعال</span>
+                        {% endif %}
+                    </td>
+                    <td class="text-end">
+                        <div class="d-flex gap-1 justify-content-end">
+                            <form method="POST" action="{{ url_for('admin_coupons_page') }}" class="m-0">
+                                <input type="hidden" name="action" value="toggle">
+                                <input type="hidden" name="coupon_id" value="{{ cp.id }}">
+                                <button type="submit" class="btn btn-sm btn-outline-warning rounded-pill">
+                                    {% if cp.active %}غیرفعال{% else %}فعال{% endif %}
+                                </button>
+                            </form>
+                            <form method="POST" action="{{ url_for('admin_coupons_page') }}" class="m-0" onsubmit="return confirm('کد تخفیف {{ cp.code }} حذف شود؟')">
+                                <input type="hidden" name="action" value="delete">
+                                <input type="hidden" name="coupon_id" value="{{ cp.id }}">
+                                <button type="submit" class="btn btn-sm btn-outline-danger rounded-pill">حذف</button>
+                            </form>
+                        </div>
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="7" class="text-center text-muted py-4">هنوز کد تخفیفی ثبت نشده است.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

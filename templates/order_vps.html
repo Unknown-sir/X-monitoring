@@ -148,6 +148,14 @@
                             <strong>توضیحات سرور تست ۱ ساعته:</strong> این سرور فقط با <strong>امکانات پایه (1 Core / 2GB RAM / 20GB SSD)</strong> و هزینه <strong>۱۵۰,۰۰۰ تومان</strong> به مدت ۱ ساعت ارائه می‌شود و پس از اتمام ۱ ساعت خودکار خاموش و حذف می‌گردد.
                         </div>
                     </div>
+                    <div id="monthlyCouponBox">
+                        <label class="form-label"><i class="fas fa-ticket text-gold me-1"></i> کد تخفیف (مخصوص خرید سرور ماهانه)</label>
+                        <div class="input-group input-group-sm">
+                            <input type="text" name="coupon_code" id="couponCodeInput" class="form-control font-mono text-uppercase" placeholder="کد تخفیف را وارد کنید...">
+                            <button type="button" class="btn btn-outline-primary" onclick="applyOrderCoupon()">اعمال کد</button>
+                        </div>
+                        <div id="couponFeedback" class="small mt-1" style="display: none;"></div>
+                    </div>
                     <div>
                         <label class="form-label">روش پرداخت</label>
                         <select name="pay_method" class="form-select" onchange="document.getElementById('vpsReceiptBox').style.display = (this.value === 'receipt' ? 'block' : 'none');">
@@ -205,9 +213,44 @@ function updateHourlyUpfrontPreview() {
     if (prevEl) prevEl.innerText = totalUpfront.toLocaleString("en-US");
 }
 
+
+const PLAN_EFF_PRICE_MAP = {
+    {% for plan in plans %}"{{ plan.id }}": {{ plan.effective_price }},{% endfor %}
+};
+
+async function applyOrderCoupon() {
+    const code = (document.getElementById("couponCodeInput").value || "").trim();
+    const fb = document.getElementById("couponFeedback");
+    const checkedPlan = document.querySelector("input[name='plan_id']:checked");
+    const baseAmt = checkedPlan ? (PLAN_EFF_PRICE_MAP[checkedPlan.value] || 0) : 0;
+    fb.style.display = "block";
+    fb.className = "small mt-1 text-info";
+    fb.innerText = "در حال بررسی کد تخفیف...";
+    try {
+        const resp = await fetch("/api/coupon/check", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({ code: code, base_amount: baseAmt, target_scope: "server" })
+        });
+        const data = await resp.json();
+        if (!data.ok) {
+            fb.className = "small mt-1 text-danger";
+            fb.innerText = data.error || "کد تخفیف معتبر نیست.";
+        } else {
+            fb.className = "small mt-1 text-success fw-bold";
+            fb.innerText = data.message + " | مبلغ نهایی: " + data.final_amount.toLocaleString("en-US") + " تومان";
+        }
+    } catch (e) {
+        fb.className = "small mt-1 text-danger";
+        fb.innerText = "خطا در بررسی کد تخفیف.";
+    }
+}
+
 function toggleMonthlyOrTest(val) {
     const notice = document.getElementById("test1hNotice");
     if (notice) notice.style.display = (val === "test_1h") ? "block" : "none";
+    const cBox = document.getElementById("monthlyCouponBox");
+    if (cBox) cBox.style.display = (val === "monthly") ? "block" : "none";
 }
 
 function selectTest1hMode() {

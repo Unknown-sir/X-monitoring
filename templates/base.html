@@ -99,6 +99,12 @@
                 <span>مدیریت پلن‌ها و تعرفه‌ها</span>
             </a>
             {% endif %}
+            {% if has_perm('plans_manage') %}
+            <a href="{{ url_for('admin_coupons_page') }}" class="xm-nav-item {% if request.endpoint == 'admin_coupons_page' %}active{% endif %}">
+                <i class="fas fa-ticket text-gold"></i>
+                <span>مدیریت کدهای تخفیف</span>
+            </a>
+            {% endif %}
 
             {% if has_perm('esxi_create_vm') %}
             <a href="{{ url_for('create_vm_page') }}" class="xm-nav-item {% if request.endpoint == 'create_vm_page' %}active{% endif %}">

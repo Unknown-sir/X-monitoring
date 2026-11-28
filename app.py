@@ -475,6 +475,19 @@ def init_db():
         )"""
     )
     c.execute(
+        """CREATE TABLE IF NOT EXISTS coupons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE NOT NULL,
+            discount_type TEXT NOT NULL DEFAULT 'percent',
+            discount_value INTEGER NOT NULL DEFAULT 10,
+            scope TEXT NOT NULL DEFAULT 'server',
+            max_uses INTEGER NOT NULL DEFAULT 10,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT
+        )"""
+    )
+    c.execute(
         """CREATE TABLE IF NOT EXISTS system_settings (
             key TEXT PRIMARY KEY,
             value TEXT,
@@ -2345,6 +2358,15 @@ def order_vps_page():
             else:
                 charge_now = price_toman
                 order_label = p_name_fa
+            coupon_code = (request.form.get("coupon_code") or "").strip().upper()
+            if coupon_code and billing_type == "monthly":
+                ok_cpn, final_cpn_amt, disc_cpn_amt, msg_cpn = evaluate_coupon(c, coupon_code, charge_now, "server", consume=(pay_method == "wallet"))
+                if not ok_cpn:
+                    conn.close()
+                    return render_template("order_vps.html", plans=plans, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=msg_cpn)
+                charge_now = final_cpn_amt
+                if disc_cpn_amt > 0:
+                    order_label = f"{order_label} [کد تخفیف: {coupon_code}]"
             clean_name = re.sub(r"[^a-zA-Z0-9_-]", "-", vm_label) or f"cc-{p_code}-{int(time.time()) % 10000}"
 
             if pay_method == "wallet":
@@ -2370,7 +2392,7 @@ def order_vps_page():
                 else:
                     now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
                     title = f"خرید {order_label} ({clean_name})"
-                    payload = json.dumps({"plan_id": plan_id, "vm_name": clean_name, "root_password": root_password, "os_template_id": os_template_id, "billing_type": billing_type})
+                    payload = json.dumps({"plan_id": plan_id, "vm_name": clean_name, "root_password": root_password, "os_template_id": os_template_id, "billing_type": billing_type, "coupon_code": coupon_code})
                     c.execute(
                         """INSERT INTO payment_requests (
                             user_id, username, request_type, title, amount_toman, receipt_filename,
@@ -2915,6 +2937,10 @@ def renew_vps_action(server_id):
         monthly_price = 1450000
     total_cost = int(monthly_price) * months
 
+    if rc_coupon:
+        ok_rc_c, final_rc_amt, _, _ = evaluate_coupon(c, rc_coupon, cost_toman, "traffic", consume=(session.get("role") in ["admin", "owner"] or pay_method == "wallet"))
+        if ok_rc_c:
+            cost_toman = final_rc_amt
     if session.get("role") in ["admin", "owner"] or pay_method == "wallet":
         if session.get("role") not in ["admin", "owner"]:
             c.execute(
@@ -4506,6 +4532,119 @@ def hourly_billing_and_test_worker():
             logging.error(f"Hourly/Test billing worker error: {ex}")
         time.sleep(60)
 
+
+
+def evaluate_coupon(c, code: str, base_amount: int, target_scope: str, consume: bool = False) -> tuple[bool, int, int, str]:
+    """
+    Validates a discount coupon for target_scope ('server' or 'traffic').
+    Returns (ok, final_amount, discount_amount, message).
+    """
+    clean_code = (code or "").strip().upper()
+    if not clean_code:
+        return True, base_amount, 0, ""
+    c.execute(
+        "SELECT id, discount_type, discount_value, scope, max_uses, used_count, active FROM coupons WHERE UPPER(code)=?",
+        (clean_code,),
+    )
+    row = c.fetchone()
+    if not row:
+        return False, base_amount, 0, "کد تخفیف وارد شده معتبر نیست."
+    cid, d_type, d_val, scope, max_uses, used_count, active = row
+    if not active:
+        return False, base_amount, 0, "این کد تخفیف غیرفعال شده است."
+    if int(used_count or 0) >= int(max_uses or 0):
+        return False, base_amount, 0, "ظرفیت استفاده از این کد تخفیف به پایان رسیده است."
+    if target_scope == "server" and scope not in ("server", "all"):
+        return False, base_amount, 0, "این کد تخفیف فقط برای خرید ترافیک مجاز است."
+    if target_scope == "traffic" and scope not in ("traffic", "all"):
+        return False, base_amount, 0, "این کد تخفیف فقط برای خرید سرور مجاز است."
+
+    if d_type == "percent":
+        disc = int(round(base_amount * (min(100, max(1, int(d_val))) / 100.0)))
+    else:
+        disc = min(base_amount, max(0, int(d_val)))
+    final_amt = max(0, base_amount - disc)
+
+    if consume:
+        c.execute(
+            "UPDATE coupons SET used_count = used_count + 1 WHERE id=? AND used_count < max_uses",
+            (cid,),
+        )
+        if c.rowcount == 0:
+            return False, base_amount, 0, "ظرفیت استفاده از این کد تخفیف به پایان رسیده است."
+    return True, final_amt, disc, f"کد تخفیف {clean_code} اعمال شد (-{disc:,} تومان)."
+
+
+@app.route("/api/coupon/check", methods=["POST"])
+@login_required
+def api_coupon_check():
+    data = request.get_json(silent=True) or {}
+    code = (data.get("code") or "").strip()
+    base_amount = int(data.get("base_amount", 0) or 0)
+    target_scope = (data.get("target_scope") or "server").strip()
+    if not code:
+        return jsonify({"ok": False, "error": "لطفاً کد تخفیف را وارد کنید."}), 400
+    conn = get_db_connection()
+    c = conn.cursor()
+    ok, final_amt, disc, msg = evaluate_coupon(c, code, base_amount, target_scope, consume=False)
+    conn.close()
+    if not ok:
+        return jsonify({"ok": False, "error": msg}), 400
+    return jsonify({"ok": True, "final_amount": final_amt, "discount_amount": disc, "message": msg})
+
+
+@app.route("/admin_coupons", methods=["GET", "POST"])
+@perm_required("plans_manage")
+def admin_coupons_page():
+    msg = None
+    err = None
+    conn = get_db_connection()
+    c = conn.cursor()
+    if request.method == "POST":
+        action = request.form.get("action", "create")
+        if action == "create":
+            code = (request.form.get("code") or "").strip().upper()
+            d_type = request.form.get("discount_type", "percent")
+            d_val = int(request.form.get("discount_value", 10) or 10)
+            scope = request.form.get("scope", "server")
+            max_uses = max(1, int(request.form.get("max_uses", 10) or 10))
+            if not code or d_val <= 0:
+                err = "کد تخفیف و مقدار تخفیف باید معتبر باشد."
+            else:
+                try:
+                    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+                    c.execute(
+                        "INSERT INTO coupons (code, discount_type, discount_value, scope, max_uses, used_count, active, created_at) VALUES (?, ?, ?, ?, ?, 0, 1, ?)",
+                        (code, d_type, d_val, scope, max_uses, now_str),
+                    )
+                    conn.commit()
+                    msg = f"کد تخفیف {code} با ظرفیت {max_uses} بار استفاده ثبت شد."
+                except Exception:
+                    err = f"کد تخفیف {code} تکراری است."
+        elif action == "toggle":
+            cid = int(request.form.get("coupon_id", 0) or 0)
+            c.execute("UPDATE coupons SET active = CASE WHEN active=1 THEN 0 ELSE 1 END WHERE id=?", (cid,))
+            conn.commit()
+            msg = "وضعیت کد تخفیف تغییر یافت."
+        elif action == "delete":
+            cid = int(request.form.get("coupon_id", 0) or 0)
+            c.execute("DELETE FROM coupons WHERE id=?", (cid,))
+            conn.commit()
+            msg = "کد تخفیف حذف شد."
+
+    c.execute("SELECT id, code, discount_type, discount_value, scope, max_uses, used_count, active, created_at FROM coupons ORDER BY id DESC")
+    coupons = [
+        {
+            "id": r[0], "code": r[1], "discount_type": r[2], "discount_value": r[3],
+            "scope": r[4], "max_uses": r[5], "used_count": r[6],
+            "remaining": max(0, int(r[5] or 0) - int(r[6] or 0)),
+            "active": bool(r[7]), "created_at": r[8],
+        }
+        for r in c.fetchall()
+    ]
+    conn.close()
+    return render_template("admin_coupons.html", coupons=coupons, message=msg, error_msg=err)
+
 @app.route("/admin_settings", methods=["GET", "POST"])
 @perm_required("settings_manage")
 def admin_settings_page():
@@ -5281,6 +5420,7 @@ def recharge_traffic_action(server_id):
         add_amount = 1000.0
     _ad_tb = get_effective_addon_tariffs()
     cost_toman = int((add_amount / 1000.0) * _ad_tb["tb_eff"])
+    rc_coupon = (request.form.get("coupon_code") or "").strip().upper()
     pay_method = request.form.get("pay_method", "receipt").strip()
     tracking_note = request.form.get("tracking_note", "").strip()
 
