@@ -246,13 +246,25 @@ def send_hourly_traffic_report_to_admin() -> tuple[bool, str]:
     return False, f"خطا در ارسال گزارش تلگرام: {res.get('description', 'نامشخص')}"
 
 
+_WAL_INITIALIZED = False
+
+
 def get_db_connection():
-    conn = sqlite3.connect("database.db", check_same_thread=False)
+    global _WAL_INITIALIZED
+    conn = sqlite3.connect("database.db", timeout=30.0, check_same_thread=False)
     if DB_PASSWORD:
         try:
             conn.execute("PRAGMA key = ?", (DB_PASSWORD,))
         except Exception:
             pass
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        if not _WAL_INITIALIZED:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            _WAL_INITIALIZED = True
+    except Exception:
+        pass
     return conn
 
 
@@ -6559,12 +6571,18 @@ def monitor_servers():
 
 
 
+_LAST_BACKUP_MEM_TS = 0.0
+_LAST_HOURLY_MEM_TS = 0.0
+
+
 def daily_lifecycle_and_backup_worker():
     """
     Runs in background:
     1. Sends database.db backup to Owner (marmmr) on Telegram every 24 hours.
-    2. Checks server expiration dates: sends 3-day warning and auto-suspends ESXi vNIC on expiry.
+    2. Sends hourly traffic report every 1 hour.
+    3. Checks server expiration dates: sends 3-day warning and auto-suspends ESXi vNIC on expiry.
     """
+    global _LAST_BACKUP_MEM_TS, _LAST_HOURLY_MEM_TS
     while True:
         try:
             cfg = get_system_settings()
@@ -6581,7 +6599,8 @@ def daily_lifecycle_and_backup_worker():
                 except Exception:
                     due_for_backup = True
 
-            if due_for_backup:
+            if due_for_backup and (time.time() - _LAST_BACKUP_MEM_TS) >= 86400:
+                _LAST_BACKUP_MEM_TS = time.time()
                 send_database_backup_to_owner(force=False)
 
             # 1b. Check 1-hour (3600s) Main Server + ESXi Hosts Traffic Report
@@ -6597,7 +6616,8 @@ def daily_lifecycle_and_backup_worker():
                 except Exception:
                     due_for_hourly = True
 
-            if due_for_hourly:
+            if due_for_hourly and (time.time() - _LAST_HOURLY_MEM_TS) >= 3600:
+                _LAST_HOURLY_MEM_TS = time.time()
                 send_hourly_traffic_report_to_admin()
 
             # 2. Check Server Expiration (3-day warning + Auto-Suspend on expiry)
