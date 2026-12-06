@@ -1,55 +1,5 @@
 {% extends "base.html" %}
-{% block title %}پنل کاربری | آیرون کور کلود
-<script>
-(function() {
-    const hasProv = {{ 'true' if servers|selectattr(16, 'equalto', 'provisioning')|list|length > 0 else 'false' }};
-    if (hasProv) {
-        setTimeout(() => { window.location.reload(); }, 8000);
-    }
-})();
-</script>
-
-<!-- User Delete Server Reason Modal -->
-<div class="modal fade" id="userDeleteModal" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered">
-        <div class="modal-content" style="background: var(--bg-card-solid); border: 1px solid rgba(244, 63, 94, 0.45); color: var(--text-main);">
-            <div class="modal-header border-bottom" style="border-color: var(--border-subtle) !important;">
-                <h5 class="modal-title fw-bold text-danger"><i class="fas fa-trash-can me-1"></i> حذف سرور <span id="delSrvLabel" class="font-mono"></span></h5>
-                <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button>
-            </div>
-            <form id="userDeleteForm" method="POST" action="">
-                <div class="modal-body d-flex flex-column gap-3">
-                    <p class="small text-muted mb-1">با حذف سرور، کسر هزینه ساعتی بلافاصله متوقف شده و سرور به صورت کامل پاک می‌شود. لطفاً علت حذف را انتخاب کنید:</p>
-                    <label class="cc-perm-item">
-                        <input type="radio" name="delete_reason" value="not_needed" checked required>
-                        <span>دیگر به کارم نمی‌آید</span>
-                    </label>
-                    <label class="cc-perm-item">
-                        <input type="radio" name="delete_reason" value="ip_access" required>
-                        <span>اکسسی آی‌پی (اختلال یا فیلترینگ آی‌پی)</span>
-                    </label>
-                    <label class="cc-perm-item">
-                        <input type="radio" name="delete_reason" value="other" required>
-                        <span>سایر</span>
-                    </label>
-                </div>
-                <div class="modal-footer border-top" style="border-color: var(--border-subtle) !important;">
-                    <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
-                    <button type="submit" class="btn btn-sm btn-danger rounded-pill px-4">تایید و حذف کامل سرور</button>
-                </div>
-            </form>
-        </div>
-    </div>
-</div>
-<script>
-function openUserDeleteModal(srvId, srvName, srvIp) {
-    document.getElementById("delSrvLabel").innerText = srvName + " (" + srvIp + ")";
-    document.getElementById("userDeleteForm").action = "/server/" + srvId + "/user_delete";
-    new bootstrap.Modal(document.getElementById("userDeleteModal")).show();
-}
-</script>
-
-{% endblock %}
+{% block title %}پنل کاربری | آیرون کور کلود{% endblock %}
 {% block content %}
 
 {% set ns = namespace(total_used=0.0, total_limit=0.0, active_cnt=0) %}
@@ -60,6 +10,13 @@ function openUserDeleteModal(srvId, srvName, srvIp) {
 {% endfor %}
 {% set total_pct = ((ns.total_used / ns.total_limit) * 100)|round(1) if ns.total_limit > 0 else 0 %}
 {% set dash_offset = (289 - (289 * ([total_pct, 100]|min) / 100))|round(1) %}
+
+{% if request.args.get('msg') %}
+<div class="alert alert-success anim-fade-up"><i class="fas fa-check-circle me-1"></i> {{ request.args.get('msg') }}</div>
+{% endif %}
+{% if request.args.get('err') %}
+<div class="alert alert-danger anim-fade-up"><i class="fas fa-circle-exclamation me-1"></i> {{ request.args.get('err') }}</div>
+{% endif %}
 
 <!-- Top Header Actions -->
 <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4 anim-fade-up">
@@ -241,6 +198,10 @@ function openUserDeleteModal(srvId, srvName, srvIp) {
                     <i class="fas fa-terminal"></i> کنسول وب
                 </a>
 
+                <button type="button" class="btn btn-sm btn-outline-warning" onclick="openChangePassModal({{ srv_id }}, '{{ srv_name|e }}', '{{ srv_ip|e }}')">
+                    <i class="fas fa-key"></i> تغییر رمز
+                </button>
+
                 <form method="POST" action="{{ url_for('user_power_action', server_id=srv_id, action='on') }}" class="m-0">
                     <button type="submit" class="btn btn-sm btn-outline-primary"><i class="fas fa-play"></i> روشن</button>
                 </form>
@@ -398,4 +359,84 @@ function openUserDeleteModal(srvId, srvName, srvIp) {
 </div>
 {% endif %}
 
+
+<!-- Change Server Root Password Modal -->
+<div class="modal fade" id="changePassModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content" style="background: var(--bg-card-solid); border: 1px solid rgba(139, 92, 246, 0.45); color: var(--text-main);">
+            <div class="modal-header border-bottom" style="border-color: var(--border-subtle) !important;">
+                <h5 class="modal-title fw-bold text-gold"><i class="fas fa-key me-1"></i> تغییر رمز root سرور <span id="cpSrvLabel" class="font-mono"></span></h5>
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button>
+            </div>
+            <form id="changePassForm" method="POST" action="">
+                <div class="modal-body d-flex flex-column gap-3">
+                    <div>
+                        <label class="form-label small">رمز عبور جدید (حداقل ۶ کاراکتر)</label>
+                        <input type="text" name="new_password" class="form-control font-mono" placeholder="NewStrongPass123" minlength="6" required>
+                    </div>
+                    <div>
+                        <label class="form-label small">رمز فعلی سرور (اختیاری — فقط اگر قبلاً دستی تغییر داده‌اید)</label>
+                        <input type="password" name="current_password" class="form-control font-mono" placeholder="خالی بگذارید = استفاده از رمز ثبت‌شده در پنل">
+                    </div>
+                </div>
+                <div class="modal-footer border-top" style="border-color: var(--border-subtle) !important;">
+                    <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
+                    <button type="submit" class="btn btn-sm btn-primary rounded-pill px-4"><i class="fas fa-check me-1"></i> اعمال رمز جدید</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- User Delete Server Reason Modal -->
+<div class="modal fade" id="userDeleteModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content" style="background: var(--bg-card-solid); border: 1px solid rgba(244, 63, 94, 0.45); color: var(--text-main);">
+            <div class="modal-header border-bottom" style="border-color: var(--border-subtle) !important;">
+                <h5 class="modal-title fw-bold text-danger"><i class="fas fa-trash-can me-1"></i> حذف سرور <span id="delSrvLabel" class="font-mono"></span></h5>
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button>
+            </div>
+            <form id="userDeleteForm" method="POST" action="">
+                <div class="modal-body d-flex flex-column gap-3">
+                    <p class="small text-muted mb-1">با حذف سرور، کسر هزینه ساعتی بلافاصله متوقف شده و سرور به صورت کامل پاک می‌شود. لطفاً علت حذف را انتخاب کنید:</p>
+                    <label class="cc-perm-item">
+                        <input type="radio" name="delete_reason" value="not_needed" checked required>
+                        <span>دیگر به کارم نمی‌آید</span>
+                    </label>
+                    <label class="cc-perm-item">
+                        <input type="radio" name="delete_reason" value="ip_access" required>
+                        <span>اکسسی آی‌پی (اختلال یا فیلترینگ آی‌پی)</span>
+                    </label>
+                    <label class="cc-perm-item">
+                        <input type="radio" name="delete_reason" value="other" required>
+                        <span>سایر</span>
+                    </label>
+                </div>
+                <div class="modal-footer border-top" style="border-color: var(--border-subtle) !important;">
+                    <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
+                    <button type="submit" class="btn btn-sm btn-danger rounded-pill px-4">تایید و حذف کامل سرور</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script>
+function openChangePassModal(srvId, srvName, srvIp) {
+    document.getElementById("cpSrvLabel").innerText = srvName + " (" + srvIp + ")";
+    document.getElementById("changePassForm").action = "/server/" + srvId + "/change_password";
+    new bootstrap.Modal(document.getElementById("changePassModal")).show();
+}
+function openUserDeleteModal(srvId, srvName, srvIp) {
+    document.getElementById("delSrvLabel").innerText = srvName + " (" + srvIp + ")";
+    document.getElementById("userDeleteForm").action = "/server/" + srvId + "/user_delete";
+    new bootstrap.Modal(document.getElementById("userDeleteModal")).show();
+}
+(function() {
+    const hasProv = {{ 'true' if servers|selectattr(16, 'equalto', 'provisioning')|list|length > 0 else 'false' }};
+    if (hasProv) {
+        setTimeout(() => { window.location.reload(); }, 8000);
+    }
+})();
+</script>
 {% endblock %}

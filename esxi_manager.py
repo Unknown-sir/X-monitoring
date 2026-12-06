@@ -962,3 +962,42 @@ def delete_vm_from_esxi(
             ssh.close()
     except Exception as ex:
         return False, f"خطا در حذف VM از ESXi: {ex}"
+
+
+def change_linux_root_password_via_ssh(
+    vm_ip: str,
+    ssh_user: str,
+    current_password: str,
+    new_password: str,
+    ssh_port: int = 22,
+    timeout: int = 12,
+) -> Tuple[bool, str]:
+    """Changes the Linux root (and ssh_user if non-root) password on the target VM via SSH."""
+    if not vm_ip or "در انتظار" in str(vm_ip):
+        return False, "آی‌پی معتبر برای اتصال به سرور ثبت نشده است."
+    if not new_password or len(new_password) < 6 or "\n" in new_password or "\r" in new_password:
+        return False, "رمز عبور جدید باید حداقل ۶ کاراکتر و بدون خط جدید باشد."
+    try:
+        ssh = paramiko.SSHClient()
+        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh.connect(vm_ip, port=ssh_port, username=ssh_user or "root", password=current_password or "", timeout=timeout)
+        try:
+            q_root_pair = shlex.quote(f"root:{new_password}")
+            if (ssh_user or "root") == "root":
+                cmd = f"echo {q_root_pair} | chpasswd"
+            else:
+                q_cur = shlex.quote(current_password or "")
+                q_user_pair = shlex.quote(f"{ssh_user}:{new_password}")
+                cmd = f"echo {q_cur} | sudo -S bash -c 'echo {q_root_pair} | chpasswd && echo {q_user_pair} | chpasswd'"
+            _, stdout, stderr = ssh.exec_command(cmd, timeout=15)
+            rc = stdout.channel.recv_exit_status()
+            err = stderr.read().decode("utf-8", errors="ignore").strip()
+            if rc != 0 and "password" not in err.lower():
+                return False, f"خطا در تغییر رمز روی سیستم‌عامل: {err or 'کد خطا ' + str(rc)}"
+            return True, "رمز عبور root سرور با موفقیت تغییر یافت."
+        finally:
+            ssh.close()
+    except paramiko.AuthenticationException:
+        return False, "رمز فعلی برای اتصال به سرور اشتباه است. اگر قبلاً رمز را دستی تغییر داده‌اید، رمز فعلی را در کادر مربوطه وارد کنید."
+    except Exception as ex:
+        return False, f"اتصال به سرور ({vm_ip}) برقرار نشد: {ex}"

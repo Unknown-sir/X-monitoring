@@ -4657,6 +4657,48 @@ def admin_coupons_page():
     conn.close()
     return render_template("admin_coupons.html", coupons=coupons, message=msg, error_msg=err)
 
+
+
+@app.route("/server/<int:server_id>/change_password", methods=["POST"])
+@login_required
+def user_change_server_password(server_id):
+    if not user_can_access_server(session["user_id"], session.get("role", "user"), server_id):
+        return "Forbidden", 403
+    new_password = (request.form.get("new_password") or "").strip()
+    current_password_in = (request.form.get("current_password") or "").strip()
+
+    if len(new_password) < 6:
+        return redirect(url_for("dashboard", err="رمز عبور جدید باید حداقل ۶ کاراکتر باشد."))
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT name, ip, username, password, is_suspended FROM servers WHERE id=?", (server_id,))
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        return redirect(url_for("dashboard", err="سرور مورد نظر یافت نشد."))
+
+    sname, sip, ssh_user, db_pass, is_susp = row
+    if is_susp:
+        conn.close()
+        return redirect(url_for("dashboard", err="این سرور مسدود است؛ ابتدا سرویس را تمدید یا شارژ کنید."))
+
+    use_cur_pw = current_password_in or db_pass or ""
+    ok, msg = esxi_manager.change_linux_root_password_via_ssh(sip, ssh_user or "root", use_cur_pw, new_password)
+    if ok:
+        now_iso = datetime.datetime.utcnow().isoformat()
+        c.execute("UPDATE servers SET password=?, updated_at=? WHERE id=?", (new_password, now_iso, server_id))
+        c.execute(
+            "INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'info', ?, ?)",
+            (server_id, f"رمز عبور سرور {sname} ({sip}) توسط {session.get('username')} تغییر یافت.", now_iso),
+        )
+        conn.commit()
+        conn.close()
+        invalidate_servers_cache()
+        return redirect(url_for("dashboard", msg=f"رمز عبور سرور {sname} با موفقیت تغییر یافت."))
+    conn.close()
+    return redirect(url_for("dashboard", err=msg))
+
 @app.route("/admin_settings", methods=["GET", "POST"])
 @perm_required("settings_manage")
 def admin_settings_page():
