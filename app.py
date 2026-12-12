@@ -6369,7 +6369,6 @@ def monitor_server(server_id):
             ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             ssh.connect(ip, username=username, password=password, timeout=10)
             nic = detect_iface(ssh)
-            vnstat_monthly = build_vnstat_monthly_cmd(nic, reset_date)
             command = (
                 "nproc; "
                 "awk '/^cpu /{u=$2+$4; t=$2+$4+$5; if(t>0) printf \"%.1f\\n\", (u*100)/t; else print 0}' /proc/stat; "
@@ -6383,8 +6382,7 @@ def monitor_server(server_id):
                 "awk -v r1=$R1 -v r2=$R2 'BEGIN{printf \"%.2f\\n\", ((r2-r1)*8)/1000000}'; "
                 "awk -v t1=$T1 -v t2=$T2 'BEGIN{printf \"%.2f\\n\", ((t2-t1)*8)/1000000}'; "
                 "df -BG / | awk 'NR==2 {gsub(\"G\",\"\",$2); print $2}'; "
-                "echo 0; echo 0; "
-                f"({vnstat_monthly}) 2>/dev/null || echo 0"
+                "echo 0; echo 0; echo 0"
             )
             _, stdout, _ = ssh.exec_command(command)
             raw_output = stdout.read().decode().strip()
@@ -6406,9 +6404,8 @@ def monitor_server(server_id):
             total_disk = safe_float(6)
             disk_read = safe_float(7) / 1024.0
             disk_write = safe_float(8) / 1024.0
-            vnstat_usage = safe_float(9)
-            # For ESXi-managed servers, NEVER overwrite authoritative ESXi vSwitch usage with guest vnstat (which may be 0)
-            traffic_usage = db_traffic_usage if esxi_host_id else (vnstat_usage if vnstat_usage > 0 else db_traffic_usage)
+            # Traffic usage is strictly measured from ESXi vSwitch by monitor_servers()
+            traffic_usage = db_traffic_usage
             traffic_remaining = max(0.0, traffic_limit - traffic_usage) if traffic_limit > 0 else 0.0
 
             now_iso = datetime.datetime.utcnow().isoformat()
@@ -6419,17 +6416,6 @@ def monitor_server(server_id):
                 else 0.0
             )
             ssh.close()
-
-            if not esxi_host_id and vnstat_usage > 0:
-                c.execute(
-                    "UPDATE servers SET traffic_usage=?, updated_at=? WHERE id=?",
-                    (traffic_usage, now_iso, server_id),
-                )
-                c.execute(
-                    "INSERT INTO traffic_samples (server_id, usage_gib, created_at) VALUES (?, ?, ?)",
-                    (server_id, traffic_usage, now_iso),
-                )
-                conn.commit()
             conn.close()
 
             data = {
@@ -6989,7 +6975,7 @@ def monitor_servers():
                 now_iso = datetime.datetime.utcnow().isoformat()
                 traffic_usage_new = curr_usage_gib
 
-                # 1. Preferred: ESXi-Level Direct vSwitch Reading (Zero Guest SSH Dependency!)
+                # Read traffic strictly from ESXi vSwitch (never from inside the guest server)
                 if esxi_host_id and esxi_ip and (vm_name or name):
                     ok_esxi, dl_bytes, ul_bytes, _ = esxi_manager.get_vm_network_stats_on_esxi(
                         esxi_ip, esxi_port, esxi_user, esxi_pass, vm_name or name
@@ -7016,16 +7002,6 @@ def monitor_servers():
                             "UPDATE servers SET last_esxi_rx_bytes=?, last_esxi_tx_bytes=? WHERE id=?",
                             (dl_bytes, ul_bytes, server_id),
                         )
-                else:
-                    # 2. Fallback for non-ESXi manual servers: Guest SSH vnstat
-                    ssh = paramiko.SSHClient()
-                    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                    ssh.connect(ip, username=username, password=password, timeout=10)
-                    nic = detect_iface(ssh)
-                    traffic_cmd = build_vnstat_monthly_cmd(nic, reset_date, billing_mode=billing_mode)
-                    _, stdout, _ = ssh.exec_command(traffic_cmd)
-                    traffic_usage_output = stdout.read().decode().strip()
-                    traffic_usage_new = float(traffic_usage_output.splitlines()[-1]) if traffic_usage_output else curr_usage_gib
 
                 c.execute(
                     "UPDATE servers SET traffic_usage=?, updated_at=? WHERE id=?",

@@ -822,11 +822,20 @@ def get_vm_network_stats_on_esxi(
         vm_list_out = stdout.read().decode("utf-8", errors="ignore")
 
         world_id = None
+        target_raw = (vm_name or "").strip()
         for line in vm_list_out.splitlines():
+            m_row = re.match(r"^\s*(\d+)\s+(.+?)\s+\d+\s+", line)
+            if m_row:
+                row_wid = m_row.group(1)
+                row_name = m_row.group(2).strip()
+                if row_name == target_raw or row_name == clean_name:
+                    world_id = row_wid
+                    break
+                continue
             parts = line.strip().split()
             if len(parts) >= 2 and parts[0].isdigit():
                 row_name = parts[1]
-                if row_name == vm_name or row_name == clean_name:
+                if row_name == target_raw or row_name == clean_name:
                     world_id = parts[0]
                     break
 
