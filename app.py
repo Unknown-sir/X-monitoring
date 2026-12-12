@@ -165,20 +165,35 @@ def detect_iface(ssh) -> str:
 
 def build_vnstat_monthly_cmd(nic: str, reset_date: str | None, billing_mode: str = "download") -> str:
     safe_nic = nic if IFACE_RE.match(nic or "") else "ens34"
-    # vnstat -m output columns: YYYY-MM | rx | unit | tx | unit | total | unit
-    # $3=rx_val, $4=rx_unit, $6=tx_val, $7=tx_unit, $9=total_val, $10=total_unit (or standard $8/$9)
+    # Use pipe-separated fields so both vnstat 1.x and 2.x parse identically:
+    # $1 = "<date> <rx_val> <rx_unit>", $2 = "<tx_val> <tx_unit>", $3 = "<total_val> <total_unit>"
     if billing_mode == "download":
-        val_expr = '{if ($4 == "TiB") sum += $3 * 1024; else if ($4 == "MiB") sum += $3 / 1024.0; else sum += $3}'
+        field_expr = 's=$1; sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); n=split(s,a,/[ \t]+/); v=a[n-1]+0; u=a[n]'
     elif billing_mode == "upload":
-        val_expr = '{if ($7 == "TiB") sum += $6 * 1024; else if ($7 == "MiB") sum += $6 / 1024.0; else sum += $6}'
+        field_expr = 's=$2; sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); n=split(s,a,/[ \t]+/); v=a[n-1]+0; u=a[n]'
     else:
-        val_expr = '{if ($9 == "TiB") sum += $8 * 1024; else sum += $8}'
+        field_expr = 's=$3; sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); n=split(s,a,/[ \t]+/); v=a[n-1]+0; u=a[n]'
+
+    body_expr = (
+        f'{field_expr}; '
+        'if (u=="TiB"||u=="TB") sum+=v*1024; '
+        'else if (u=="MiB"||u=="MB") sum+=v/1024.0; '
+        'else if (u=="KiB"||u=="KB") sum+=v/(1024.0*1024.0); '
+        'else sum+=v'
+    )
 
     if reset_date and RESET_DATE_RE.match(str(reset_date).strip()):
         clean_date = str(reset_date).strip()
-        return f"vnstat -m -i {safe_nic} | awk '/[0-9]{{4}}-[0-9]{{2}}/ && $1 >= \"{clean_date}\" && !/estimated/ {val_expr} END {{print sum ? sum : 0}}'"
-    return f"vnstat -m -i {safe_nic} | awk '/[0-9]{{4}}-[0-9]{{2}}/ && !/estimated/ {val_expr} END {{print sum ? sum : 0}}'"
-
+        return (
+            f"vnstat -m -i {safe_nic} | awk -F'|' "
+            f"'/[0-9][0-9][0-9][0-9]-[0-9][0-9]/ && !/estimated/ {{dt=$1; sub(/^[ \\t]+/,\"\",dt); split(dt,d,/[ \\t]+/); if (d[1] >= \"{clean_date}\") {{{body_expr}}}}} "
+            f"END {{printf \"%.4f\\n\", sum+0}}'"
+        )
+    return (
+        f"vnstat -m -i {safe_nic} | awk -F'|' "
+        f"'/[0-9][0-9][0-9][0-9]-[0-9][0-9]/ && !/estimated/ {{{body_expr}}} "
+        f"END {{printf \"%.4f\\n\", sum+0}}'"
+    )
 
 def get_local_host_download_gib() -> float:
     """Reads Download (RX) bytes directly from the main panel server's /proc/net/dev (excludes loopback)."""
@@ -6070,9 +6085,20 @@ def reset_traffic(server_id):
             logging.error(f"Failed to reset traffic for {ip}: {str(e)}")
 
         reset_date = datetime.datetime.now().strftime("%Y-%m")
+        new_rx, new_tx = 0, 0
+        if esxi_ip and vmid:
+            c.execute("SELECT vm_name, name FROM servers WHERE id=?", (server_id,))
+            nm_row = c.fetchone()
+            target_vname = (nm_row[0] or nm_row[1]) if nm_row else ""
+            if target_vname:
+                ok_r, r_dl, r_ul, _ = esxi_manager.get_vm_network_stats_on_esxi(
+                    esxi_ip, esxi_port, esxi_user, esxi_pass, target_vname
+                )
+                if ok_r:
+                    new_rx, new_tx = r_dl, r_ul
         c.execute(
-            "UPDATE servers SET traffic_usage=0, reset_date=?, updated_at=? WHERE id=?",
-            (reset_date, datetime.datetime.utcnow().isoformat(), server_id),
+            "UPDATE servers SET traffic_usage=0, last_esxi_rx_bytes=?, last_esxi_tx_bytes=?, reset_date=?, updated_at=? WHERE id=?",
+            (new_rx, new_tx, reset_date, datetime.datetime.utcnow().isoformat(), server_id),
         )
 
         if is_suspended and vmid and esxi_ip:
@@ -6969,18 +6995,23 @@ def monitor_servers():
                         esxi_ip, esxi_port, esxi_user, esxi_pass, vm_name or name
                     )
                     if ok_esxi:
-                        # Handle VM reboot counter reset via Delta Accumulator
-                        delta_dl = (dl_bytes - last_rx_bytes) if dl_bytes >= last_rx_bytes else dl_bytes
-                        delta_ul = (ul_bytes - last_tx_bytes) if ul_bytes >= last_tx_bytes else ul_bytes
-
-                        if billing_mode == "download":
-                            delta_bytes = max(0, delta_dl)
-                        elif billing_mode == "upload":
-                            delta_bytes = max(0, delta_ul)
+                        # If this is the very first poll of an already-running VM (no baseline yet),
+                        # record the current ESXi counters as baseline instead of billing old uptime traffic.
+                        if last_rx_bytes == 0 and last_tx_bytes == 0 and curr_usage_gib == 0 and (dl_bytes + ul_bytes) > (50 * 1024 * 1024):
+                            delta_bytes = 0
                         else:
-                            delta_bytes = max(0, delta_dl + delta_ul)
+                            # Handle VM reboot counter reset via Delta Accumulator
+                            delta_dl = (dl_bytes - last_rx_bytes) if dl_bytes >= last_rx_bytes else dl_bytes
+                            delta_ul = (ul_bytes - last_tx_bytes) if ul_bytes >= last_tx_bytes else ul_bytes
 
-                        traffic_usage_new = round(curr_usage_gib + (delta_bytes / (1024.0 ** 3)), 4)
+                            if billing_mode == "download":
+                                delta_bytes = max(0, delta_dl)
+                            elif billing_mode == "upload":
+                                delta_bytes = max(0, delta_ul)
+                            else:
+                                delta_bytes = max(0, delta_dl + delta_ul)
+
+                        traffic_usage_new = round(curr_usage_gib + (delta_bytes / (1024.0 ** 3)), 6)
                         c.execute(
                             "UPDATE servers SET last_esxi_rx_bytes=?, last_esxi_tx_bytes=? WHERE id=?",
                             (dl_bytes, ul_bytes, server_id),
