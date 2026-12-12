@@ -582,6 +582,20 @@ def init_db():
     for sk, sv, st in default_settings:
         c.execute("INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)", (sk, sv, st))
 
+    c.execute("SELECT value FROM system_settings WHERE key='esxi_rx_tx_dir_fixed_v2'")
+    if not c.fetchone():
+        try:
+            c.execute(
+                "UPDATE servers SET last_esxi_rx_bytes = COALESCE(last_esxi_tx_bytes, 0), "
+                "last_esxi_tx_bytes = COALESCE(last_esxi_rx_bytes, 0)"
+            )
+            c.execute(
+                "INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('esxi_rx_tx_dir_fixed_v2', '1', ?)",
+                (now_init,),
+            )
+        except Exception as e:
+            logging.warning(f"esxi_rx_tx_dir_fixed_v2 migration warning: {e}")
+
     c.execute("PRAGMA table_info(ip_pool)")
     ipp_cols = [info[1] for info in c.fetchall()]
     for col_n, col_t in [
@@ -6981,27 +6995,37 @@ def monitor_servers():
                         esxi_ip, esxi_port, esxi_user, esxi_pass, vm_name or name
                     )
                     if ok_esxi:
-                        # If this is the very first poll of an already-running VM (no baseline yet),
-                        # record the current ESXi counters as baseline instead of billing old uptime traffic.
-                        if last_rx_bytes == 0 and last_tx_bytes == 0 and curr_usage_gib == 0 and (dl_bytes + ul_bytes) > (50 * 1024 * 1024):
-                            delta_bytes = 0
+                        # Ignore transient all-zero reads if VM previously had non-zero counters
+                        if dl_bytes == 0 and ul_bytes == 0 and (last_rx_bytes > 0 or last_tx_bytes > 0):
+                            logging.warning(f"Transient zero ESXi counters for server {server_id} ({ip}); keeping baseline.")
                         else:
-                            # Handle VM reboot counter reset via Delta Accumulator
-                            delta_dl = (dl_bytes - last_rx_bytes) if dl_bytes >= last_rx_bytes else dl_bytes
-                            delta_ul = (ul_bytes - last_tx_bytes) if ul_bytes >= last_tx_bytes else ul_bytes
-
-                            if billing_mode == "download":
-                                delta_bytes = max(0, delta_dl)
-                            elif billing_mode == "upload":
-                                delta_bytes = max(0, delta_ul)
+                            # First poll of an already-running VM (no baseline yet): record baseline without billing old uptime
+                            if last_rx_bytes == 0 and last_tx_bytes == 0 and curr_usage_gib == 0 and (dl_bytes + ul_bytes) > (50 * 1024 * 1024):
+                                delta_bytes = 0
                             else:
-                                delta_bytes = max(0, delta_dl + delta_ul)
+                                # Handle VM reboot counter reset via Delta Accumulator
+                                delta_dl = (dl_bytes - last_rx_bytes) if dl_bytes >= last_rx_bytes else dl_bytes
+                                delta_ul = (ul_bytes - last_tx_bytes) if ul_bytes >= last_tx_bytes else ul_bytes
 
-                        traffic_usage_new = round(curr_usage_gib + (delta_bytes / (1024.0 ** 3)), 6)
-                        c.execute(
-                            "UPDATE servers SET last_esxi_rx_bytes=?, last_esxi_tx_bytes=? WHERE id=?",
-                            (dl_bytes, ul_bytes, server_id),
-                        )
+                                if billing_mode == "download":
+                                    delta_bytes = max(0, delta_dl)
+                                elif billing_mode == "upload":
+                                    delta_bytes = max(0, delta_ul)
+                                else:
+                                    delta_bytes = max(0, delta_dl + delta_ul)
+
+                                # Sanity cap: >50 GiB in a single ~10s poll (>40 Gbps) indicates counter desync; re-baseline
+                                if delta_bytes > (50 * (1024 ** 3)):
+                                    logging.warning(
+                                        f"Anomalous ESXi delta ({delta_bytes} bytes) for server {server_id} ({ip}); re-baselining without billing spike."
+                                    )
+                                    delta_bytes = 0
+
+                            traffic_usage_new = round(curr_usage_gib + (delta_bytes / (1024.0 ** 3)), 6)
+                            c.execute(
+                                "UPDATE servers SET last_esxi_rx_bytes=?, last_esxi_tx_bytes=? WHERE id=?",
+                                (dl_bytes, ul_bytes, server_id),
+                            )
 
                 c.execute(
                     "UPDATE servers SET traffic_usage=?, updated_at=? WHERE id=?",

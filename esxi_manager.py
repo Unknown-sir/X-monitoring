@@ -858,6 +858,7 @@ def get_vm_network_stats_on_esxi(
 
         total_dl_bytes = 0
         total_ul_bytes = 0
+        parsed_any = False
         for pid in port_ids:
             _, stdout, _ = ssh.exec_command(f"esxcli network port stats get -p {pid}")
             stats_out = stdout.read().decode("utf-8", errors="ignore")
@@ -868,10 +869,14 @@ def get_vm_network_stats_on_esxi(
             rx_m = re.search(r"Bytes (?:received|Rx):\s*(\d+)", stats_out, re.IGNORECASE)
             if tx_m:
                 total_dl_bytes += int(tx_m.group(1))
+                parsed_any = True
             if rx_m:
                 total_ul_bytes += int(rx_m.group(1))
+                parsed_any = True
 
         ssh.close()
+        if not parsed_any:
+            return False, 0, 0, "آمار پورت از ESXi قابل خواندن نبود."
         return True, total_dl_bytes, total_ul_bytes, "OK"
     except Exception as e:
         return False, 0, 0, str(e)
