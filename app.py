@@ -643,6 +643,9 @@ def init_db():
         ("kyc_reject_reason", "TEXT DEFAULT NULL"),
         ("kyc_submitted_at", "TEXT DEFAULT NULL"),
         ("gender", "TEXT DEFAULT NULL"),
+        ("is_banned", "INTEGER DEFAULT 0"),
+        ("ban_reason", "TEXT DEFAULT NULL"),
+        ("banned_at", "TEXT DEFAULT NULL"),
     ]:
         if k_col not in ucols:
             try:
@@ -945,11 +948,72 @@ def is_user_kyc_blocked(user_id: int, role: str) -> bool:
 
 
 
+def ban_or_unban_user(uid: int, ban: bool = True, reason: str = "", actor: str = "مدیریت"):
+    """Bans or unbans a user account, updates DB, and notifies user via Telegram if linked."""
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT id, username, role, telegram_chat_id FROM users WHERE id=?", (uid,))
+    u_row = c.fetchone()
+    if not u_row:
+        conn.close()
+        return False, "کاربر یافت نشد."
+    uname, urole, tg_cid = u_row[1], u_row[2], (u_row[3] or "").strip()
+    if ban and (urole == "owner" or uname == "marmmr"):
+        conn.close()
+        return False, "امکان بن کردن مالک سیستم وجود ندارد."
+    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    clean_reason = (reason or "").strip()[:250] or "نقض قوانین سرویس / تصمیم مدیریت"
+    if ban:
+        c.execute(
+            "UPDATE users SET is_banned=1, active=0, ban_reason=?, banned_at=? WHERE id=?",
+            (clean_reason, now_str, uid),
+        )
+    else:
+        c.execute(
+            "UPDATE users SET is_banned=0, active=1, ban_reason=NULL, banned_at=NULL WHERE id=?",
+            (uid,),
+        )
+    conn.commit()
+    conn.close()
+
+    if tg_cid:
+        if ban:
+            tg_msg = (
+                f"🚫 *حساب کاربری شما مسدود (بن) شد*\n\n"
+                f"👤 نام کاربری: `{uname}`\n"
+                f"📝 علت: {clean_reason}\n\n"
+                f"امکان ورود به پنل کاربری آیرون کور کلود برای این حساب غیرفعال شده است."
+            )
+        else:
+            tg_msg = (
+                f"✅ *مسدودیت حساب کاربری شما رفع شد*\n\n"
+                f"👤 نام کاربری: `{uname}`\n"
+                f"اکنون می‌توانید مجدداً وارد پنل آیرون کور کلود شوید."
+            )
+        tg_api_request("sendMessage", data={"chat_id": tg_cid, "text": tg_msg, "parse_mode": "Markdown"})
+
+    if ban:
+        return True, f"کاربر «{uname}» (#{uid}) بن شد و دسترسی ورود او مسدود گردید."
+    return True, f"بن کاربر «{uname}» (#{uid}) برداشته شد."
+
+
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if "user_id" not in session:
             return redirect(url_for("login"))
+        try:
+            conn = get_db_connection()
+            c = conn.cursor()
+            c.execute("SELECT COALESCE(is_banned, 0), COALESCE(active, 1) FROM users WHERE id=?", (session["user_id"],))
+            urow = c.fetchone()
+            conn.close()
+            if not urow or int(urow[0] or 0) == 1 or int(urow[1] or 0) != 1:
+                was_banned = bool(urow and int(urow[0] or 0) == 1)
+                session.clear()
+                return redirect(url_for("login", banned=1) if was_banned else url_for("login"))
+        except Exception:
+            pass
         return f(*args, **kwargs)
 
     return decorated_function
@@ -2096,14 +2160,30 @@ def landing():
 @app.route("/login", methods=["GET", "POST"])
 def login():
     error_msg = None
+    if request.args.get("banned") == "1":
+        error_msg = "🚫 حساب کاربری شما توسط مدیریت مسدود (بن) شده است و امکان ورود به پنل وجود ندارد."
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         conn = get_db_connection()
         c = conn.cursor()
-        c.execute("SELECT id, username, password, role, active FROM users WHERE username=? AND active=1", (username,))
+        c.execute(
+            "SELECT id, username, password, role, active, COALESCE(is_banned, 0), ban_reason FROM users WHERE username=?",
+            (username,),
+        )
         user = c.fetchone()
         if user and verify_password(user[2], password):
+            if int(user[5] or 0) == 1:
+                reason_txt = (user[6] or "").strip()
+                conn.close()
+                error_msg = "🚫 حساب کاربری شما توسط مدیریت مسدود (بن) شده است و امکان ورود به پنل وجود ندارد."
+                if reason_txt:
+                    error_msg += f" (علت: {reason_txt})"
+                return render_template("login.html", error_msg=error_msg)
+            if int(user[4] or 0) != 1:
+                conn.close()
+                error_msg = "⛔ حساب کاربری شما غیرفعال است."
+                return render_template("login.html", error_msg=error_msg)
             if not str(user[2]).startswith(("scrypt:", "pbkdf2:")):
                 c.execute("UPDATE users SET password=? WHERE id=?", (generate_password_hash(password), user[0]))
                 conn.commit()
@@ -2705,19 +2785,25 @@ def kyc_page():
 
             if cfg.get("admin_chat_id"):
                 st_label = "✅ تایید خودکار (کد ملی معتبر)" if new_status == "verified" else "⏳ در انتظار تایید مدیریت"
+                kyc_uid = session["user_id"]
+                kyc_buttons = []
+                if new_status != "verified":
+                    kyc_buttons.append({"text": "✅ تایید احراز", "callback_data": f"kyc_verify:{kyc_uid}"})
+                kyc_buttons.append({"text": "🚫 بن کردن کاربر", "callback_data": f"kyc_ban:{kyc_uid}"})
                 tg_api_request(
                     "sendMessage",
                     data={
                         "chat_id": cfg["admin_chat_id"],
                         "text": (
                             f"🪪 *ثبت اطلاعات احراز هویت مشتری*\n\n"
-                            f"👤 *نام کاربری:* `{session.get('username')}`\n"
+                            f"👤 *نام کاربری:* `{session.get('username')}` (UID #{kyc_uid})\n"
                             f"📝 *نام و نام خانوادگی:* {full_name}\n"
                             f"📱 *تلفن همراه:* `{mob_or_err}`\n"
                             f"🔢 *کد ملی:* `{nid_or_err}`\n"
                             f"📍 *وضعیت:* {st_label}"
                         ),
                         "parse_mode": "Markdown",
+                        "reply_markup": json.dumps({"inline_keyboard": [kyc_buttons]}),
                     },
                 )
 
@@ -2780,6 +2866,21 @@ def admin_kyc_page():
             c.execute("UPDATE users SET kyc_status='rejected', kyc_reject_reason=?, kyc_required=1 WHERE id=?", (reason, uid))
             conn.commit()
             msg = f"احراز هویت کاربر #{uid} رد شد و کاربر ملزم به ثبت مجدد اطلاعات گردید."
+        elif action == "ban_user":
+            uid = int(request.form.get("user_id", 0) or 0)
+            reason = request.form.get("ban_reason", "").strip()
+            ok_b, b_msg = ban_or_unban_user(uid, ban=True, reason=reason, actor=session.get("username", "مدیریت"))
+            if ok_b:
+                msg = b_msg
+            else:
+                err = b_msg
+        elif action == "unban_user":
+            uid = int(request.form.get("user_id", 0) or 0)
+            ok_ub, ub_msg = ban_or_unban_user(uid, ban=False, actor=session.get("username", "مدیریت"))
+            if ok_ub:
+                msg = ub_msg
+            else:
+                err = ub_msg
         elif action == "edit_user_kyc":
             uid = int(request.form.get("user_id", 0) or 0)
             full_name = request.form.get("full_name", "").strip()
@@ -2801,9 +2902,10 @@ def admin_kyc_page():
 
     c.execute(
         """SELECT id, username, role, full_name, phone_number, national_id,
-                  COALESCE(kyc_status, 'unverified'), COALESCE(kyc_required, 0), kyc_reject_reason, kyc_submitted_at
+                  COALESCE(kyc_status, 'unverified'), COALESCE(kyc_required, 0), kyc_reject_reason, kyc_submitted_at,
+                  COALESCE(is_banned, 0), ban_reason
            FROM users WHERE username != 'marmmr'
-           ORDER BY CASE WHEN kyc_status='pending' THEN 0 WHEN kyc_status='verified' THEN 1 ELSE 2 END ASC, id DESC"""
+           ORDER BY COALESCE(is_banned, 0) DESC, CASE WHEN kyc_status='pending' THEN 0 WHEN kyc_status='verified' THEN 1 ELSE 2 END ASC, id DESC"""
     )
     users_kyc = [
         {
@@ -2817,6 +2919,8 @@ def admin_kyc_page():
             "kyc_required": bool(r[7]),
             "reject_reason": r[8] or "",
             "submitted_at": r[9] or "",
+            "is_banned": bool(r[10]),
+            "ban_reason": r[11] or "",
         }
         for r in c.fetchall()
     ]
@@ -6438,6 +6542,56 @@ def _handle_tg_update(upd: dict):
         msg = cq.get("message", {})
         chat_id = str(msg.get("chat", {}).get("id", ""))
         message_id = msg.get("message_id")
+
+        if data.startswith("kyc_ban:") or data.startswith("kyc_unban:") or data.startswith("kyc_verify:"):
+            if admin_chat and chat_id != admin_chat:
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⛔ فقط مدیر مجاز است.", "show_alert": True})
+                return
+            action_part, uid_part = data.split(":", 1)
+            target_uid = int(uid_part)
+            if action_part == "kyc_ban":
+                ok_res, res_msg = ban_or_unban_user(target_uid, ban=True, reason="مسدودشده در بررسی احراز هویت", actor="ربات تلگرام")
+                if ok_res and message_id:
+                    tg_api_request(
+                        "editMessageReplyMarkup",
+                        data={
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "reply_markup": json.dumps({"inline_keyboard": [[{"text": "✅ رفع بن کاربر", "callback_data": f"kyc_unban:{target_uid}"}]]}),
+                        },
+                    )
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": res_msg[:190], "show_alert": True})
+                return
+            if action_part == "kyc_unban":
+                ok_res, res_msg = ban_or_unban_user(target_uid, ban=False, actor="ربات تلگرام")
+                if ok_res and message_id:
+                    tg_api_request(
+                        "editMessageReplyMarkup",
+                        data={
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "reply_markup": json.dumps({"inline_keyboard": [[{"text": "🚫 بن کردن کاربر", "callback_data": f"kyc_ban:{target_uid}"}]]}),
+                        },
+                    )
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": res_msg[:190], "show_alert": True})
+                return
+            if action_part == "kyc_verify":
+                conn = get_db_connection()
+                c = conn.cursor()
+                c.execute("UPDATE users SET kyc_status='verified', kyc_reject_reason=NULL WHERE id=?", (target_uid,))
+                conn.commit()
+                conn.close()
+                if message_id:
+                    tg_api_request(
+                        "editMessageReplyMarkup",
+                        data={
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "reply_markup": json.dumps({"inline_keyboard": [[{"text": "🚫 بن کردن کاربر", "callback_data": f"kyc_ban:{target_uid}"}]]}),
+                        },
+                    )
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": f"✅ احراز هویت کاربر #{target_uid} تایید شد.", "show_alert": True})
+                return
 
         if data.startswith("pay_approve:"):
             if admin_chat and chat_id != admin_chat:

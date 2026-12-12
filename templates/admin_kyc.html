@@ -81,7 +81,12 @@
                     <td class="font-mono text-info">{{ u.phone_number or '—' }}</td>
                     <td class="font-mono text-gold fw-bold">{{ u.national_id or '—' }}</td>
                     <td>
-                        {% if u.kyc_status == 'verified' %}
+                        {% if u.is_banned %}
+                            <span class="badge bg-danger"><i class="fas fa-ban"></i> بن شده (مسدود)</span>
+                            {% if u.ban_reason %}
+                            <div class="text-danger mt-1" style="font-size: 0.72rem;">{{ u.ban_reason }}</div>
+                            {% endif %}
+                        {% elif u.kyc_status == 'verified' %}
                             <span class="badge bg-success-subtle"><i class="fas fa-check"></i> احراز شده</span>
                         {% elif u.kyc_status == 'pending' %}
                             <span class="badge bg-warning-subtle"><i class="fas fa-clock"></i> منتظر تایید</span>
@@ -123,11 +128,30 @@
                             <form method="POST" action="{{ url_for('admin_kyc_page') }}" class="d-flex gap-1 m-0">
                                 <input type="hidden" name="action" value="reject_user">
                                 <input type="hidden" name="user_id" value="{{ u.id }}">
-                                <input type="text" name="reject_reason" class="form-control form-control-sm" placeholder="علت رد / درخواست اصلاح..." style="width: 155px;" required>
+                                <input type="text" name="reject_reason" class="form-control form-control-sm" placeholder="علت رد / درخواست اصلاح..." style="width: 145px;" required>
                                 <button type="submit" class="btn btn-sm btn-outline-danger py-1 px-2">
                                     <i class="fas fa-xmark"></i> رد
                                 </button>
                             </form>
+
+                            {% if u.is_banned %}
+                            <form method="POST" action="{{ url_for('admin_kyc_page') }}" class="m-0">
+                                <input type="hidden" name="action" value="unban_user">
+                                <input type="hidden" name="user_id" value="{{ u.id }}">
+                                <button type="submit" class="btn btn-sm btn-outline-success py-1 px-2">
+                                    <i class="fas fa-unlock"></i> رفع بن
+                                </button>
+                            </form>
+                            {% else %}
+                            <form method="POST" action="{{ url_for('admin_kyc_page') }}" class="d-flex gap-1 m-0" onsubmit="return confirm('آیا از بن کردن دائم این کاربر و مسدودسازی ورود او مطمئن هستید؟');">
+                                <input type="hidden" name="action" value="ban_user">
+                                <input type="hidden" name="user_id" value="{{ u.id }}">
+                                <input type="text" name="ban_reason" class="form-control form-control-sm" placeholder="علت بن (اختیاری)..." style="width: 130px;">
+                                <button type="submit" class="btn btn-sm btn-danger py-1 px-2">
+                                    <i class="fas fa-ban"></i> بن
+                                </button>
+                            </form>
+                            {% endif %}
                         </div>
                     </td>
                 </tr>
