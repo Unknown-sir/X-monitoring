@@ -471,8 +471,25 @@ def init_db():
             user_id INTEGER DEFAULT NULL,
             visitor_name TEXT NOT NULL,
             visitor_contact TEXT DEFAULT NULL,
+            visitor_ip TEXT DEFAULT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        )"""
+    )
+    c.execute("PRAGMA table_info(live_chat_sessions)")
+    lcs_cols = [info[1] for info in c.fetchall()]
+    if "visitor_ip" not in lcs_cols:
+        try:
+            c.execute("ALTER TABLE live_chat_sessions ADD COLUMN visitor_ip TEXT DEFAULT NULL")
+        except Exception:
+            pass
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS banned_ips (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip TEXT UNIQUE NOT NULL,
+            reason TEXT DEFAULT NULL,
+            banned_by TEXT DEFAULT NULL,
+            created_at TEXT NOT NULL
         )"""
     )
     c.execute(
@@ -3815,8 +3832,180 @@ def setup_domain_nginx_ssl(domain: str, ssl_email: str = "") -> tuple[bool, str]
 
 
 
+_BANNED_IP_LOCK = threading.Lock()
+_BANNED_IP_CACHE = set()
+_BANNED_IP_LOADED = False
+_LIVE_CHAT_RATE_LOCK = threading.Lock()
+_LIVE_CHAT_RATE_WINDOW = {}
+
+_SCANNER_PROBE_RE = re.compile(
+    r"(?:<\s*script\b|onerror\s*=|onload\s*=|<\s*svg\b[^>]*on\w+\s*=|<\s*img\b[^>]*on\w+\s*=|'\s*or\s*'1'\s*=\s*'1|\bunion\s+select\b|\{\{\s*7\s*\*\s*7\s*\}\}|\$\{\s*7\s*\*\s*7\s*\}|<%=\s*7\s*\*\s*7\s*%>)",
+    re.IGNORECASE,
+)
+
+
+def get_client_ip() -> str:
+    """Extracts and validates the real client IP address behind reverse proxies."""
+    candidates = []
+    for hdr in ("CF-Connecting-IP", "X-Real-IP"):
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            candidates.append(val)
+    xff = (request.headers.get("X-Forwarded-For") or "").strip()
+    if xff:
+        for part in xff.split(","):
+            p = part.strip()
+            if p:
+                candidates.append(p)
+                break
+    if request.remote_addr:
+        candidates.append(str(request.remote_addr).strip())
+    for cand in candidates:
+        try:
+            return str(ipaddress.ip_address(cand))
+        except ValueError:
+            continue
+    return ""
+
+
+def _reload_banned_ips_cache():
+    global _BANNED_IP_LOADED
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("SELECT ip FROM banned_ips")
+        rows = c.fetchall()
+        conn.close()
+        with _BANNED_IP_LOCK:
+            _BANNED_IP_CACHE.clear()
+            for r in rows:
+                if r and r[0]:
+                    _BANNED_IP_CACHE.add(str(r[0]).strip())
+            _BANNED_IP_LOADED = True
+    except Exception:
+        pass
+
+
+def ban_ip_on_server(ip_str: str, reason: str = "", banned_by: str = "Telegram Admin"):
+    """Bans an IP in SQLite + in-memory cache + OS firewall (ufw/iptables) on the panel server."""
+    raw = (ip_str or "").strip()
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+    except ValueError:
+        return False, "آدرس IP معتبر نیست."
+    if ip_obj.is_loopback or ip_obj.is_unspecified:
+        return False, f"امکان مسدودسازی آدرس داخلی ({ip_obj}) وجود ندارد."
+    clean_ip = str(ip_obj)
+    now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute(
+        """INSERT INTO banned_ips (ip, reason, banned_by, created_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(ip) DO UPDATE SET
+               reason=excluded.reason,
+               banned_by=excluded.banned_by,
+               created_at=excluded.created_at""",
+        (clean_ip, (reason or "مسدودشده از طریق چت آنلاین")[:250], (banned_by or "Admin")[:100], now_iso),
+    )
+    conn.commit()
+    conn.close()
+    with _BANNED_IP_LOCK:
+        _BANNED_IP_CACHE.add(clean_ip)
+
+    fw_notes = []
+    # 1. Try UFW if active
+    ufw_bin = shutil.which("ufw")
+    if ufw_bin:
+        try:
+            st = subprocess.run([ufw_bin, "status"], capture_output=True, text=True, timeout=5)
+            if st.returncode == 0 and "Status: active" in (st.stdout or ""):
+                res = subprocess.run(
+                    [ufw_bin, "insert", "1", "deny", "from", clean_ip, "to", "any"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if res.returncode == 0:
+                    fw_notes.append("UFW")
+        except Exception as e:
+            logging.warning(f"UFW ban error for {clean_ip}: {e}")
+
+    # 2. Apply iptables / ip6tables DROP rule directly on server
+    ipt_bin = shutil.which("ip6tables" if ip_obj.version == 6 else "iptables")
+    if ipt_bin:
+        try:
+            chk = subprocess.run([ipt_bin, "-C", "INPUT", "-s", clean_ip, "-j", "DROP"], capture_output=True, text=True, timeout=5)
+            if chk.returncode != 0:
+                ins = subprocess.run([ipt_bin, "-I", "INPUT", "1", "-s", clean_ip, "-j", "DROP"], capture_output=True, text=True, timeout=5)
+                if ins.returncode == 0:
+                    fw_notes.append(os.path.basename(ipt_bin))
+            else:
+                fw_notes.append(os.path.basename(ipt_bin))
+        except Exception as e:
+            logging.warning(f"iptables ban error for {clean_ip}: {e}")
+
+    if fw_notes:
+        return True, f"IP `{clean_ip}` هم در پنل (403) و هم در فایروال سرور ({', '.join(fw_notes)}) مسدود شد."
+    return True, f"IP `{clean_ip}` در سطح پنل (403) مسدود شد (دسترسی روت برای UFW/iptables یافت نشد)."
+
+
+def unban_ip_on_server(ip_str: str):
+    """Removes an IP ban from SQLite + cache + OS firewall."""
+    raw = (ip_str or "").strip()
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+    except ValueError:
+        return False, "آدرس IP معتبر نیست."
+    clean_ip = str(ip_obj)
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("DELETE FROM banned_ips WHERE ip=?", (clean_ip,))
+    conn.commit()
+    conn.close()
+    with _BANNED_IP_LOCK:
+        _BANNED_IP_CACHE.discard(clean_ip)
+
+    ufw_bin = shutil.which("ufw")
+    if ufw_bin:
+        try:
+            subprocess.run([ufw_bin, "--force", "delete", "deny", "from", clean_ip, "to", "any"], capture_output=True, text=True, timeout=8)
+        except Exception:
+            pass
+    ipt_bin = shutil.which("ip6tables" if ip_obj.version == 6 else "iptables")
+    if ipt_bin:
+        try:
+            while subprocess.run([ipt_bin, "-D", "INPUT", "-s", clean_ip, "-j", "DROP"], capture_output=True, text=True, timeout=5).returncode == 0:
+                pass
+        except Exception:
+            pass
+    return True, f"مسدودیت IP `{clean_ip}` از پنل و فایروال سرور برداشته شد."
+
+
+@app.before_request
+def block_banned_ips():
+    if not _BANNED_IP_LOADED:
+        _reload_banned_ips_cache()
+    client_ip = get_client_ip()
+    if client_ip:
+        with _BANNED_IP_LOCK:
+            if client_ip in _BANNED_IP_CACHE:
+                return jsonify({"ok": False, "error": "Access denied."}), 403
+
+
 @app.route("/api/live_chat/send", methods=["POST"])
 def api_live_chat_send():
+    visitor_ip = get_client_ip()
+    if visitor_ip:
+        now_ts = time.time()
+        with _LIVE_CHAT_RATE_LOCK:
+            hist = [t for t in _LIVE_CHAT_RATE_WINDOW.get(visitor_ip, []) if now_ts - t < 60.0]
+            if len(hist) >= 12:
+                _LIVE_CHAT_RATE_WINDOW[visitor_ip] = hist
+                return jsonify({"ok": False, "error": "تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید."}), 429
+            hist.append(now_ts)
+            _LIVE_CHAT_RATE_WINDOW[visitor_ip] = hist
+
     data = request.get_json(silent=True) or {}
     msg_text = (data.get("message") or "").strip()
     if not msg_text:
@@ -3836,6 +4025,10 @@ def api_live_chat_send():
         v_name = (data.get("visitor_name") or "مهمان سایت").strip()[:60]
         v_contact = (data.get("visitor_contact") or "").strip()[:80]
 
+    if _SCANNER_PROBE_RE.search(msg_text) or _SCANNER_PROBE_RE.search(v_name) or _SCANNER_PROBE_RE.search(v_contact):
+        logging.warning(f"Blocked live chat probe from IP={visitor_ip}: name={v_name!r}")
+        return jsonify({"ok": False, "error": "پیام شما حاوی الگوهای غیرمجاز امنیتی است و ارسال نشد."}), 400
+
     now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db_connection()
     c = conn.cursor()
@@ -3844,13 +4037,13 @@ def api_live_chat_send():
     if srow:
         sess_id = srow[0]
         c.execute(
-            "UPDATE live_chat_sessions SET updated_at=?, user_id=COALESCE(user_id, ?), visitor_name=?, visitor_contact=COALESCE(NULLIF(?, ''), visitor_contact) WHERE id=?",
-            (now_iso, user_id, v_name, v_contact, sess_id),
+            "UPDATE live_chat_sessions SET updated_at=?, user_id=COALESCE(user_id, ?), visitor_name=?, visitor_contact=COALESCE(NULLIF(?, ''), visitor_contact), visitor_ip=COALESCE(NULLIF(?, ''), visitor_ip) WHERE id=?",
+            (now_iso, user_id, v_name, v_contact, visitor_ip, sess_id),
         )
     else:
         c.execute(
-            "INSERT INTO live_chat_sessions (session_token, user_id, visitor_name, visitor_contact, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (token, user_id, v_name, v_contact, now_iso, now_iso),
+            "INSERT INTO live_chat_sessions (session_token, user_id, visitor_name, visitor_contact, visitor_ip, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (token, user_id, v_name, v_contact, visitor_ip, now_iso, now_iso),
         )
         sess_id = c.lastrowid
 
@@ -3869,10 +4062,11 @@ def api_live_chat_send():
             f"💬 پیام جدید چت آنلاین سایت [#CHAT-{sess_id}]\n"
             f"👤 نام: {v_name}\n"
             f"📱 تماس/شناسه: {v_contact or 'ثبت نشده'}\n"
+            f"🌐 IP: {visitor_ip or 'نامشخص'}\n"
             f"───────────────\n"
             f"{msg_text}\n"
             f"───────────────\n"
-            f"↩️ برای پاسخ به مشتری، مستقیم روی همین پیام Reply کنید."
+            f"↩️ برای پاسخ روی پیام Reply کنید | برای مسدودسازی IP با /ban Reply کنید."
         )
         tg_res = tg_api_request("sendMessage", data={"chat_id": target_group, "text": tg_text})
         if tg_res.get("ok") and tg_res.get("result", {}).get("message_id"):
@@ -6378,8 +6572,96 @@ def _handle_tg_update(upd: dict):
             )
             return
 
-        # Handle Admin Reply in Telegram Support Group -> Forward to Website Live Chatbox
+        # Handle Admin /ban command (Reply on #CHAT-<id> message) -> Ban IP on server & panel
         reply_to = msg.get("reply_to_message")
+        if reply_to and not msg.get("from", {}).get("is_bot", False) and re.match(r"^/ban(?:@\w+)?(?:\s|$)", text.strip()):
+            sender_id = msg.get("from", {}).get("id")
+            is_adm_ok = bool(admin_chat and str(sender_id) == str(admin_chat))
+            if not is_adm_ok and sender_id:
+                mem_res = tg_api_request("getChatMember", data={"chat_id": chat_id, "user_id": sender_id})
+                if (mem_res.get("result") or {}).get("status", "") in ("creator", "administrator"):
+                    is_adm_ok = True
+            if not is_adm_ok:
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": "⛔ فقط ادمین‌های مجاز می‌توانند IP را مسدود کنند."})
+                return
+
+            replied_tg_id = reply_to.get("message_id")
+            replied_text = reply_to.get("text") or reply_to.get("caption") or ""
+            sess_id = None
+            target_ip = ""
+            conn = get_db_connection()
+            c = conn.cursor()
+            if replied_tg_id:
+                c.execute("SELECT session_id FROM live_chat_messages WHERE tg_message_id=? LIMIT 1", (int(replied_tg_id),))
+                r_row = c.fetchone()
+                if r_row:
+                    sess_id = r_row[0]
+            if not sess_id:
+                m_chat = re.search(r"\[#CHAT-(\d+)\]", replied_text)
+                if m_chat:
+                    sess_id = int(m_chat.group(1))
+            if sess_id:
+                c.execute("SELECT visitor_ip FROM live_chat_sessions WHERE id=? LIMIT 1", (sess_id,))
+                ip_row = c.fetchone()
+                if ip_row and ip_row[0]:
+                    target_ip = str(ip_row[0]).strip()
+            conn.close()
+
+            if not target_ip:
+                m_ip = re.search(r"IP:\s*([0-9a-fA-F:\.]+)", replied_text)
+                if m_ip:
+                    target_ip = m_ip.group(1).strip()
+
+            if not target_ip:
+                tg_api_request(
+                    "sendMessage",
+                    data={
+                        "chat_id": chat_id,
+                        "reply_to_message_id": msg.get("message_id"),
+                        "text": "⚠️ آدرس IP برای این پیام ثبت نشده است (مربوط به قبل از فعال‌سازی ثبت IP یا پیام نامعتبر است).",
+                    },
+                )
+                return
+
+            adm_from = msg.get("from", {})
+            adm_name = f"{adm_from.get('first_name', '')} {adm_from.get('last_name', '')}".strip() or "Telegram Admin"
+            ban_reason = re.sub(r"^/ban(?:@\w+)?\s*", "", text.strip()) or f"مسدودشده از چت #CHAT-{sess_id or '?'}"
+            ok_ban, ban_msg = ban_ip_on_server(target_ip, reason=ban_reason, banned_by=adm_name)
+            tg_api_request(
+                "sendMessage",
+                data={
+                    "chat_id": chat_id,
+                    "reply_to_message_id": msg.get("message_id"),
+                    "text": f"{'🚫' if ok_ban else '⚠️'} {ban_msg}",
+                    "parse_mode": "Markdown",
+                },
+            )
+            return
+
+        if not msg.get("from", {}).get("is_bot", False) and re.match(r"^/unban(?:@\w+)?\s+", text.strip()):
+            sender_id = msg.get("from", {}).get("id")
+            is_adm_ok = bool(admin_chat and str(sender_id) == str(admin_chat))
+            if not is_adm_ok and sender_id:
+                mem_res = tg_api_request("getChatMember", data={"chat_id": chat_id, "user_id": sender_id})
+                if (mem_res.get("result") or {}).get("status", "") in ("creator", "administrator"):
+                    is_adm_ok = True
+            if not is_adm_ok:
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": "⛔ دسترسی غیرمجاز."})
+                return
+            unban_ip = re.sub(r"^/unban(?:@\w+)?\s+", "", text.strip()).split()[0]
+            ok_ub, ub_msg = unban_ip_on_server(unban_ip)
+            tg_api_request(
+                "sendMessage",
+                data={
+                    "chat_id": chat_id,
+                    "reply_to_message_id": msg.get("message_id"),
+                    "text": f"{'✅' if ok_ub else '⚠️'} {ub_msg}",
+                    "parse_mode": "Markdown",
+                },
+            )
+            return
+
+        # Handle Admin Reply in Telegram Support Group -> Forward to Website Live Chatbox
         if reply_to and not msg.get("from", {}).get("is_bot", False) and not text.startswith("/"):
             replied_tg_id = reply_to.get("message_id")
             sess_id = None
