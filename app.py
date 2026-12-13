@@ -6018,6 +6018,7 @@ def manage_servers():
             traffic_limit = float(request.form.get("traffic_limit", 0) or 0)
         except ValueError:
             traffic_limit = 0.0
+        traffic_usage_raw = (request.form.get("traffic_usage") or "").strip()
         telegram_chat_id = request.form.get("telegram_chat_id", "").strip()
 
         if password:
@@ -6030,6 +6031,20 @@ def manage_servers():
                 "UPDATE servers SET name=?, ip=?, username=?, traffic_limit=?, telegram_chat_id=? WHERE id=?",
                 (name, ip, username, traffic_limit, telegram_chat_id, server_id),
             )
+        if traffic_usage_raw != "":
+            try:
+                new_usage = max(0.0, float(traffic_usage_raw))
+                now_iso = datetime.datetime.utcnow().isoformat()
+                c.execute(
+                    "UPDATE servers SET traffic_usage=?, last_billed_traffic_gib=?, updated_at=? WHERE id=?",
+                    (new_usage, new_usage, now_iso, server_id),
+                )
+                c.execute(
+                    "INSERT INTO traffic_samples (server_id, usage_gib, created_at) VALUES (?, ?, ?)",
+                    (server_id, new_usage, now_iso),
+                )
+            except ValueError:
+                pass
         conn.commit()
         conn.close()
         invalidate_servers_cache()
@@ -6080,6 +6095,64 @@ def admin_resync_esxi_traffic():
     invalidate_servers_cache()
     logging.info(f"Admin resynced ESXi traffic baseline for {synced} servers.")
     return redirect(url_for("manage_servers", resync_ok=synced))
+
+
+@app.route("/servers/<int:server_id>/traffic_usage", methods=["POST"])
+@perm_required("servers_manage")
+def update_server_traffic_usage(server_id):
+    usage_raw = (request.form.get("traffic_usage") or "").strip()
+    try:
+        new_usage = float(usage_raw)
+        if new_usage < 0:
+            raise ValueError("negative usage")
+    except (TypeError, ValueError):
+        return redirect(request.referrer or url_for("manage_servers"))
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute(
+        """SELECT s.traffic_limit, s.is_suspended, s.vmid, s.vm_name, s.name,
+                  h.ip, h.port, h.username, h.password
+           FROM servers s LEFT JOIN esxi_hosts h ON s.esxi_host_id = h.id WHERE s.id=?""",
+        (server_id,),
+    )
+    row = c.fetchone()
+    if row:
+        traffic_limit, is_suspended, vmid, vm_name, srv_name, esxi_ip, esxi_port, esxi_user, esxi_pass = row
+        now_iso = datetime.datetime.utcnow().isoformat()
+        # Snapshot current ESXi raw counters so future delta counting starts cleanly from this manual value
+        if esxi_ip and (vm_name or srv_name):
+            ok_e, dl_b, ul_b, _ = esxi_manager.get_vm_network_stats_on_esxi(
+                esxi_ip, esxi_port, esxi_user, esxi_pass, vm_name or srv_name
+            )
+            if ok_e:
+                c.execute(
+                    "UPDATE servers SET traffic_usage=?, last_billed_traffic_gib=?, last_esxi_rx_bytes=?, last_esxi_tx_bytes=?, updated_at=? WHERE id=?",
+                    (new_usage, new_usage, dl_b, ul_b, now_iso, server_id),
+                )
+            else:
+                c.execute(
+                    "UPDATE servers SET traffic_usage=?, last_billed_traffic_gib=?, updated_at=? WHERE id=?",
+                    (new_usage, new_usage, now_iso, server_id),
+                )
+        else:
+            c.execute(
+                "UPDATE servers SET traffic_usage=?, last_billed_traffic_gib=?, updated_at=? WHERE id=?",
+                (new_usage, new_usage, now_iso, server_id),
+            )
+        c.execute(
+            "INSERT INTO traffic_samples (server_id, usage_gib, created_at) VALUES (?, ?, ?)",
+            (server_id, new_usage, now_iso),
+        )
+        # Re-evaluate port suspend/unsuspend state against limit
+        t_lim = float(traffic_limit or 0.0)
+        if t_lim > 0 and is_suspended and new_usage <= t_lim and vmid and esxi_ip:
+            esxi_manager.set_vnic_connection(esxi_ip, esxi_port, esxi_user, esxi_pass, vmid, connected=True)
+            c.execute("UPDATE servers SET is_suspended=0 WHERE id=?", (server_id,))
+        conn.commit()
+    conn.close()
+    invalidate_servers_cache()
+    return redirect(request.referrer or url_for("manage_servers"))
 
 
 @app.route("/servers/<int:server_id>/limit", methods=["POST"])

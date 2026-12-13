@@ -76,10 +76,14 @@
                                 <div class="font-mono small fw-semibold">
                                     {{ '%.2f'|format(server[8] or 0) }} / {{ server[5] if server[5] else '∞' }} GiB
                                 </div>
+                                <form method="POST" action="{{ url_for('update_server_traffic_usage', server_id=server[0]) }}" class="d-flex gap-1 mt-1 align-items-center" title="ثبت دستی حجم مصرف‌شده در دیتابیس">
+                                    <input type="number" step="0.01" min="0" name="traffic_usage" value="{{ '%.2f'|format(server[8] or 0) }}" class="form-control form-control-sm py-0 px-2 font-mono" style="max-width:78px;font-size:0.74rem;" placeholder="مصرف GiB">
+                                    <button type="submit" class="btn btn-sm btn-outline-warning py-0 px-2" style="font-size:0.71rem;">ثبت مصرف</button>
+                                </form>
                                 {% if session.get('role') == 'owner' %}
-                                <form method="POST" action="{{ url_for('update_server_limit', server_id=server[0]) }}" class="d-flex gap-1 mt-1">
-                                    <input type="number" step="0.1" min="0" name="traffic_limit" value="{{ server[5] or '' }}" class="form-control form-control-sm py-0 px-2" style="max-width:75px;font-size:0.75rem;" placeholder="GiB">
-                                    <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.72rem;">ثبت</button>
+                                <form method="POST" action="{{ url_for('update_server_limit', server_id=server[0]) }}" class="d-flex gap-1 mt-1 align-items-center" title="تغییر سقف ترافیک مجاز">
+                                    <input type="number" step="0.1" min="0" name="traffic_limit" value="{{ server[5] or '' }}" class="form-control form-control-sm py-0 px-2 font-mono" style="max-width:78px;font-size:0.74rem;" placeholder="سقف GiB">
+                                    <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.71rem;">ثبت سقف</button>
                                 </form>
                                 {% endif %}
                             </td>
@@ -104,7 +108,7 @@
                                     </a>
                                     <button type="button" class="btn btn-sm btn-outline-light rounded-pill"
                                             data-bs-toggle="modal" data-bs-target="#editServerModal"
-                                            onclick="openEditModal({{ server[0] }}, '{{ server[1]|e }}', '{{ server[2]|e }}', '{{ server[3]|e }}', '{{ server[5] or 0 }}', '{{ (server[6] or '')|e }}')">
+                                            onclick="openEditModal({{ server[0] }}, '{{ server[1]|e }}', '{{ server[2]|e }}', '{{ server[3]|e }}', '{{ server[5] or 0 }}', '{{ (server[6] or '')|e }}', '{{ '%.2f'|format(server[8] or 0) }}')">
                                         <i class="fas fa-pen"></i> ویرایش
                                     </button>
                                     <a href="{{ url_for('change_ip_page', server_id=server[0]) }}" class="btn btn-sm btn-outline-info rounded-pill">
@@ -186,9 +190,15 @@
                             <input type="number" step="0.1" name="traffic_limit" id="modal_srv_limit" class="form-control">
                         </div>
                     </div>
-                    <div>
-                        <label class="form-label">چت آیدی تلگرام</label>
-                        <input type="text" name="telegram_chat_id" id="modal_srv_chat" class="form-control font-mono">
+                    <div class="row g-2">
+                        <div class="col-md-6">
+                            <label class="form-label">حجم مصرف‌شده فعلی (GiB)</label>
+                            <input type="number" step="0.01" min="0" name="traffic_usage" id="modal_srv_usage" class="form-control font-mono">
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label">چت آیدی تلگرام</label>
+                            <input type="text" name="telegram_chat_id" id="modal_srv_chat" class="form-control font-mono">
+                        </div>
                     </div>
                 </div>
                 <div class="modal-footer border-top" style="border-color: var(--border-color) !important;">
@@ -201,13 +211,15 @@
 </div>
 
 <script>
-function openEditModal(id, name, ip, user, limit, chat) {
+function openEditModal(id, name, ip, user, limit, chat, usage) {
     document.getElementById('modal_srv_id').value = id;
     document.getElementById('modal_srv_name').value = name;
     document.getElementById('modal_srv_ip').value = ip;
     document.getElementById('modal_srv_user').value = user;
     document.getElementById('modal_srv_limit').value = limit;
     document.getElementById('modal_srv_chat').value = chat;
+    const uEl = document.getElementById('modal_srv_usage');
+    if (uEl) uEl.value = usage !== undefined ? usage : '0';
 }
 
 function filterServersTable() {
