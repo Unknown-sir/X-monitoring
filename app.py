@@ -1739,9 +1739,12 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
             ipv6=new_v6 or old_v6,
             ipv6_gateway=new_v6gw or old_v6gw,
         )
-        esxi_manager.apply_netplan_to_vm(old_ip, ssh_u, ssh_p, netplan_yaml)
+        ok_np, np_err = esxi_manager.apply_netplan_to_vm(old_ip, ssh_u, ssh_p, netplan_yaml)
         invalidate_servers_cache()
-        return f"آی‌پی اصلی سرور {srv_name} به {new_ip} تغییر یافت و در Netplan اعمال شد."
+        if ok_np:
+            return f"آی‌پی اصلی سرور {srv_name} به {new_ip} تغییر یافت و در Netplan اعمال شد."
+        logging.warning(f"apply_netplan_to_vm failed for change_ip on server {server_id} ({old_ip}): {np_err}")
+        return f"آی‌پی اصلی سرور {srv_name} در پنل به {new_ip} تغییر یافت، اما اعمال خودکار روی سیستم‌عامل با خطا مواجه شد ({np_err})."
     else:
         c.execute("UPDATE ip_pool SET is_allocated=1, server_id=? WHERE id=?", (server_id, pool_id))
         current_extras = [x.strip() for x in re.split(r"[,\n]", old_extras) if x.strip()]
@@ -1750,15 +1753,18 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
         c.execute("UPDATE servers SET extra_ips=? WHERE id=?", (updated_extras, server_id))
         netplan_yaml = esxi_manager.generate_netplan_yaml(
             primary_ipv4=old_ip,
-            gateway_ipv4=old_gw or "185.42.212.129",
-            netmask_or_prefix=old_mask or "25",
+            gateway_ipv4=old_gw or new_gw or "185.42.212.129",
+            netmask_or_prefix=old_mask or new_mask or "25",
             extra_ips=current_extras,
             ipv6=old_v6,
             ipv6_gateway=old_v6gw,
         )
-        esxi_manager.apply_netplan_to_vm(old_ip, ssh_u, ssh_p, netplan_yaml)
+        ok_np, np_err = esxi_manager.apply_netplan_to_vm(old_ip, ssh_u, ssh_p, netplan_yaml)
         invalidate_servers_cache()
-        return f"آی‌پی اضافه {new_ip} به سرور {srv_name} متصل و در Netplan فعال شد."
+        if ok_np:
+            return f"آی‌پی اضافه {new_ip} به سرور {srv_name} متصل و در Netplan فعال شد."
+        logging.warning(f"apply_netplan_to_vm failed for add_extra_ip on server {server_id} ({old_ip}): {np_err}")
+        return f"آی‌پی اضافه {new_ip} در پنل به سرور {srv_name} اختصاص یافت، اما اعمال خودکار روی سیستم‌عامل با خطا مواجه شد ({np_err})."
 
 
 def decide_payment_request(req_id: int, action: str, actor_label: str, reject_reason: str | None = None) -> tuple[bool, str]:
@@ -2703,7 +2709,7 @@ def user_ip_service_page(server_id):
         tracking_note = request.form.get("tracking_note", "").strip()
 
         if pay_method == "wallet":
-            c.execute("SELECT id FROM ip_pool WHERE is_allocated=0 LIMIT 1")
+            c.execute("SELECT id FROM ip_pool WHERE is_allocated=0 AND COALESCE(ip_status, 'free')='free' LIMIT 1")
             if not c.fetchone():
                 error_msg = "در حال حاضر آی‌پی آزادی در بانک آی‌پی موجود نیست."
             else:

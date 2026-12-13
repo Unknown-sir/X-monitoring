@@ -394,20 +394,29 @@ def apply_netplan_to_vm(
             f.write("network: {config: disabled}\n")
         sftp.close()
 
-        quoted_pw = shlex.quote(ssh_password)
-        cmd = (
-            f"echo {quoted_pw} | sudo -S mkdir -p /etc/cloud/cloud.cfg.d && "
-            "sudo mv /tmp/99-disable-network-config.cfg /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg && "
-            "sudo mv /tmp/50-cloud-init.yaml /etc/netplan/50-cloud-init.yaml && "
-            "sudo chmod 600 /etc/netplan/50-cloud-init.yaml && "
-            "sudo netplan apply"
+        inner_sh = (
+            "mkdir -p /etc/cloud/cloud.cfg.d /etc/netplan/backup && "
+            "for f in /etc/netplan/*.yaml; do "
+            "[ -e \"$f\" ] && [ \"$f\" != \"/etc/netplan/50-cloud-init.yaml\" ] && mv \"$f\" /etc/netplan/backup/ || true; "
+            "done && "
+            "mv /tmp/99-disable-network-config.cfg /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg && "
+            "mv /tmp/50-cloud-init.yaml /etc/netplan/50-cloud-init.yaml && "
+            "chmod 600 /etc/netplan/50-cloud-init.yaml && "
+            "netplan apply"
         )
-        _, stdout, stderr = ssh.exec_command(cmd)
+        if ssh_user.strip() == "root":
+            cmd = inner_sh
+        else:
+            quoted_pw = shlex.quote(ssh_password)
+            quoted_sh = shlex.quote(inner_sh)
+            cmd = f"echo {quoted_pw} | sudo -S -p '' bash -c {quoted_sh}"
+        _, stdout, stderr = ssh.exec_command(cmd, timeout=30)
+        exit_code = stdout.channel.recv_exit_status()
         stdout.read()
-        err = stderr.read().decode().strip()
+        err = stderr.read().decode("utf-8", errors="ignore").strip()
         ssh.close()
-        if "error" in err.lower():
-            return False, err
+        if exit_code != 0 or "error" in err.lower():
+            return False, err or f"netplan apply exited with code {exit_code}"
         return True, "Netplan applied successfully"
     except Exception as e:
         return False, str(e)
