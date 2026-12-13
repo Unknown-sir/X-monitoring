@@ -22,7 +22,7 @@ from email.mime.text import MIMEText
 from functools import wraps
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
 import paramiko
 import redis
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -2233,6 +2233,88 @@ def login():
     return render_template("login.html", error_msg=error_msg)
 
 
+_ANTI_BOT_RATE_LOCK = threading.Lock()
+_ANTI_BOT_RATE_WINDOW = {}
+_CAPTCHA_CHARS = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+_FA_AR_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _check_form_rate_limit(bucket_key: str, max_hits: int = 6, window_sec: float = 600.0) -> bool:
+    """Returns True if allowed, False if rate limit exceeded."""
+    now_ts = time.time()
+    with _ANTI_BOT_RATE_LOCK:
+        hist = [t for t in _ANTI_BOT_RATE_WINDOW.get(bucket_key, []) if now_ts - t < window_sec]
+        if len(hist) >= max_hits:
+            _ANTI_BOT_RATE_WINDOW[bucket_key] = hist
+            return False
+        hist.append(now_ts)
+        _ANTI_BOT_RATE_WINDOW[bucket_key] = hist
+        return True
+
+
+def _build_captcha_svg(code: str) -> str:
+    w, h = 156, 48
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+        '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#0f172a"/><stop offset="100%" stop-color="#1e1b4b"/>'
+        '</linearGradient></defs>',
+        f'<rect width="{w}" height="{h}" rx="10" fill="url(#bg)"/>',
+    ]
+    noise_colors = ["#38bdf8", "#a78bfa", "#f472b6", "#34d399", "#fbbf24"]
+    for _ in range(7):
+        x1, y1 = random.randint(0, w), random.randint(0, h)
+        x2, y2 = random.randint(0, w), random.randint(0, h)
+        col = random.choice(noise_colors)
+        parts.append(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{col}" stroke-opacity="0.28" stroke-width="1.3"/>')
+    for _ in range(24):
+        cx, cy = random.randint(4, w - 4), random.randint(4, h - 4)
+        col = random.choice(noise_colors)
+        parts.append(f'<circle cx="{cx}" cy="{cy}" r="{random.uniform(0.8, 1.8):.1f}" fill="{col}" fill-opacity="0.32"/>')
+    char_colors = ["#f8fafc", "#fde047", "#7dd3fc", "#c4b5fd", "#6ee7b7"]
+    x_pos = 18
+    for ch in code:
+        y_pos = random.randint(30, 38)
+        rot = random.randint(-18, 18)
+        col = random.choice(char_colors)
+        fsize = random.randint(23, 27)
+        parts.append(
+            f'<text x="{x_pos}" y="{y_pos}" fill="{col}" font-family="monospace, sans-serif" '
+            f'font-size="{fsize}" font-weight="800" transform="rotate({rot} {x_pos} {y_pos})">{ch}</text>'
+        )
+        x_pos += 26
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+@app.route("/captcha/<scope>.svg")
+def captcha_svg(scope):
+    clean_scope = scope if scope in ("register", "ticket") else "general"
+    code = "".join(secrets.choice(_CAPTCHA_CHARS) for _ in range(5))
+    session[f"captcha_{clean_scope}"] = {"code": code, "ts": time.time()}
+    svg = _build_captcha_svg(code)
+    return Response(
+        svg,
+        mimetype="image/svg+xml",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache"},
+    )
+
+
+def verify_captcha(scope: str, raw_input: str, honeypot_val: str = "") -> tuple[bool, str]:
+    if (honeypot_val or "").strip():
+        return False, "درخواست نامعتبر شناسایی شد."
+    saved = session.pop(f"captcha_{scope}", None)
+    if not saved or not isinstance(saved, dict):
+        return False, "کد امنیتی منقضی شده است؛ لطفاً روی دکمه نوسازی کلیک کرده و مجدداً وارد کنید."
+    if (time.time() - float(saved.get("ts", 0))) > 600:
+        return False, "زمان کد امنیتی به پایان رسیده است؛ لطفاً کد جدید را وارد کنید."
+    user_code = (raw_input or "").strip().translate(_FA_AR_DIGIT_TRANS).upper()
+    expected = str(saved.get("code", "")).upper()
+    if not user_code or not expected or not secrets.compare_digest(user_code, expected):
+        return False, "کد امنیتی (کپچا) اشتباه وارد شده است."
+    return True, "OK"
+
+
 @app.route("/register", methods=["GET", "POST"])
 def register():
     error_msg = None
@@ -2244,7 +2326,16 @@ def register():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "").strip()
         telegram_chat_id = request.form.get("telegram_chat_id", "").strip()
-        if len(full_name) < 3:
+        captcha_in = request.form.get("captcha_code", "")
+        hp_val = request.form.get("website_hp", "")
+        client_ip = get_client_ip() or "unknown"
+
+        ok_cap, cap_err = verify_captcha("register", captcha_in, hp_val)
+        if not ok_cap:
+            error_msg = cap_err
+        elif not _check_form_rate_limit(f"reg:{client_ip}", max_hits=5, window_sec=600.0):
+            error_msg = "تعداد تلاش‌های ثبت‌نام از این آی‌پی بیش از حد مجاز است. لطفاً ۱۰ دقیقه دیگر تلاش کنید."
+        elif len(full_name) < 3:
             error_msg = "لطفاً نام و نام خانوادگی خود را به صورت کامل وارد کنید."
         elif len(username) < 3 or len(password) < 4:
             error_msg = "نام کاربری باید حداقل ۳ کاراکتر و رمز عبور حداقل ۴ کاراکتر باشد."
@@ -3189,6 +3280,7 @@ def os_templates_page():
 def tickets_page():
     conn = get_db_connection()
     c = conn.cursor()
+    error_msg = None
 
     if request.method == "POST":
         subject = request.form.get("subject", "").strip()
@@ -3212,7 +3304,15 @@ def tickets_page():
         target_uid_raw = request.form.get("target_user_id", "").strip()
         is_staff_sender = current_user_has_perm("tickets_reply") and target_uid_raw.isdigit() and int(target_uid_raw) != session["user_id"]
 
-        if subject and message:
+        captcha_in = request.form.get("captcha_code", "")
+        hp_val = request.form.get("website_hp", "")
+        ok_cap, cap_err = verify_captcha("ticket", captcha_in, hp_val)
+        tkt_rate_key = f"tkt:{session['user_id']}:{get_client_ip() or 'na'}"
+        if not ok_cap:
+            error_msg = cap_err
+        elif not is_staff_sender and not _check_form_rate_limit(tkt_rate_key, max_hits=5, window_sec=600.0):
+            error_msg = "تعداد تیکت‌های ثبت‌شده شما در ۱۰ دقیقه اخیر بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید."
+        elif subject and message:
             now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
             if is_staff_sender:
                 target_uid = int(target_uid_raw)
@@ -3335,7 +3435,7 @@ def tickets_page():
         for r in c.fetchall()
     ]
     conn.close()
-    return render_template("tickets.html", tickets=tickets, user_servers=user_servers)
+    return render_template("tickets.html", tickets=tickets, user_servers=user_servers, error_msg=error_msg)
 
 
 @app.route("/admin_tickets", methods=["GET", "POST"])

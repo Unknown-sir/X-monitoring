@@ -1,5 +1,11 @@
 {% extends "base.html" %}
-{% block title %}تیکت و پشتیبانی | آیرون کور کلود{% endblock %}
+{% block title %}تیکت و پشتیبانی | آیرون کور کلود<script>
+function refreshTktCaptcha() {
+    const img = document.getElementById("tktCaptchaImg");
+    if (img) img.src = "{{ url_for('captcha_svg', scope='ticket') }}?t=" + Date.now();
+}
+</script>
+{% endblock %}
 {% block content %}
 <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4 anim-fade-up">
     <div>
@@ -19,6 +25,11 @@
     <div class="col-12 col-xl-4">
         <div class="card p-4 h-100">
             <h3 class="fw-bold mb-3" style="font-size: 1.1rem;"><i class="fas fa-plus-circle text-primary me-1"></i> ثبت تیکت جدید</h3>
+            {% if error_msg %}
+            <div class="alert alert-danger py-2 small mb-3">
+                <i class="fas fa-triangle-exclamation me-1"></i> {{ error_msg }}
+            </div>
+            {% endif %}
                         <form method="POST" action="{{ url_for('tickets_page') }}" enctype="multipart/form-data" class="d-flex flex-column gap-3">
                 {% if has_perm('tickets_reply') and all_users %}
                 <div class="p-2 rounded" style="background: rgba(139, 92, 246, 0.14); border: 1px solid var(--primary);">
@@ -71,6 +82,23 @@
                 <div>
                     <label class="form-label">پیوست تصویر / اسکرین‌شات (اختیاری)</label>
                     <input type="file" name="attachment_file" accept=".jpg,.jpeg,.png,.webp" class="form-control form-control-sm">
+                </div>
+                <div style="position:absolute;left:-9999px;opacity:0;height:0;overflow:hidden;" aria-hidden="true">
+                    <input type="text" name="website_hp" tabindex="-1" autocomplete="off">
+                </div>
+                <div>
+                    <label class="form-label"><i class="fas fa-shield-halved text-primary me-1"></i> کد امنیتی (کپچا)</label>
+                    <div class="d-flex align-items-center gap-2">
+                        <img id="tktCaptchaImg" src="{{ url_for('captcha_svg', scope='ticket') }}" alt="کد امنیتی"
+                             style="height:44px;border-radius:10px;border:1px solid var(--border-color);cursor:pointer;"
+                             title="برای دریافت کد جدید کلیک کنید"
+                             onclick="refreshTktCaptcha()">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" style="height:44px;padding:0 11px;" onclick="refreshTktCaptcha()" title="کد جدید">
+                            <i class="fas fa-rotate-right"></i>
+                        </button>
+                        <input type="text" name="captcha_code" class="form-control font-mono text-center fw-bold"
+                               placeholder="کد تصویر" maxlength="6" autocomplete="off" dir="ltr" required style="letter-spacing:3px;text-transform:uppercase;">
+                    </div>
                 </div>
                 <button type="submit" class="btn btn-primary rounded-pill py-2 mt-1">
                     <i class="fas fa-paper-plane"></i> ثبت و ارسال تیکت

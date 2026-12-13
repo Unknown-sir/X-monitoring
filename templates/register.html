@@ -76,6 +76,29 @@
                     </div>
                 </div>
 
+                <!-- Honeypot anti-bot field -->
+                <div style="position:absolute;left:-9999px;opacity:0;height:0;overflow:hidden;" aria-hidden="true">
+                    <input type="text" name="website_hp" tabindex="-1" autocomplete="off">
+                </div>
+
+                <div>
+                    <label class="form-label d-flex justify-content-between align-items-center">
+                        <span><i class="fas fa-shield-halved text-primary me-1"></i> کد امنیتی (کپچا)</span>
+                        <span class="small text-muted">حروف انگلیسی یا اعداد تصویر</span>
+                    </label>
+                    <div class="d-flex align-items-center gap-2">
+                        <img id="regCaptchaImg" src="{{ url_for('captcha_svg', scope='register') }}" alt="کد امنیتی"
+                             style="height:46px;border-radius:10px;border:1px solid var(--border-color);cursor:pointer;"
+                             title="برای دریافت کد جدید کلیک کنید"
+                             onclick="refreshRegCaptcha()">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" style="height:46px;padding:0 12px;" onclick="refreshRegCaptcha()" title="کد جدید">
+                            <i class="fas fa-rotate-right"></i>
+                        </button>
+                        <input type="text" name="captcha_code" class="form-control font-mono text-center fw-bold"
+                               placeholder="کد تصویر" maxlength="6" autocomplete="off" dir="ltr" required style="letter-spacing:3px;text-transform:uppercase;">
+                    </div>
+                </div>
+
                 <button type="submit" class="btn btn-primary w-100 py-2 mt-1 rounded-pill">
                     <i class="fas fa-check-circle"></i>
                     <span>ایجاد حساب و ورود به پنل</span>
@@ -143,6 +166,10 @@ function checkPwStrength(val) {
         bar.style.background = "#10B981";
         lbl.innerHTML = '<span class="text-success">قوی</span>';
     }
+}
+function refreshRegCaptcha() {
+    const img = document.getElementById("regCaptchaImg");
+    if (img) img.src = "{{ url_for('captcha_svg', scope='register') }}?t=" + Date.now();
 }
 </script>
 {% endblock %}
