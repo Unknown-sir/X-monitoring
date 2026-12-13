@@ -26,8 +26,20 @@
                 <i class="fas fa-plus me-1"></i>
                 افزودن دستی
             </a>
+            <form method="POST" action="{{ url_for('admin_resync_esxi_traffic') }}" class="m-0" onsubmit="return confirm('آیا مطمئن هستید که می‌خواهید ترافیک ذخیره‌شده و تاریخچه مصرف همه سرورها را صفر کرده و مبنای جدید را یک‌بار از ESXi بخوانید؟');">
+                <button type="submit" class="btn btn-sm btn-outline-warning rounded-pill px-3">
+                    <i class="fas fa-rotate me-1"></i>
+                    صفر کردن و همگام‌سازی از ESXi
+                </button>
+            </form>
         </div>
     </div>
+    {% if request.args.get('resync_ok') is not none %}
+    <div class="alert alert-success py-2 small mb-3">
+        <i class="fas fa-check-circle me-1"></i>
+        ترافیک و تاریخچه قبلی همه سرورها صفر شد و مبنای جدید برای <strong>{{ request.args.get('resync_ok') }}</strong> سرور فعال مستقیماً از ESXi خوانده و ثبت گردید.
+    </div>
+    {% endif %}
 
     <div class="card mb-4 overflow-hidden">
         <div class="card-body p-0">

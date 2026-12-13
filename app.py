@@ -6045,6 +6045,43 @@ def manage_servers():
     return render_template("manage_servers.html", servers=servers)
 
 
+@app.route("/admin/resync_esxi_traffic", methods=["POST"])
+@admin_required
+def admin_resync_esxi_traffic():
+    conn = get_db_connection()
+    c = conn.cursor()
+    now_iso = datetime.datetime.utcnow().isoformat()
+    reset_date = datetime.datetime.now().strftime("%Y-%m")
+    c.execute(
+        "UPDATE servers SET traffic_usage=0, last_esxi_rx_bytes=0, last_esxi_tx_bytes=0, last_billed_traffic_gib=0, reset_date=?, updated_at=?",
+        (reset_date, now_iso),
+    )
+    c.execute("DELETE FROM traffic_samples")
+    c.execute(
+        """SELECT s.id, s.vm_name, s.name, h.ip, h.port, h.username, h.password
+           FROM servers s JOIN esxi_hosts h ON s.esxi_host_id = h.id
+           WHERE s.active=1"""
+    )
+    rows = c.fetchall()
+    synced = 0
+    for sid, vname, sname, e_ip, e_port, e_user, e_pass in rows:
+        target_name = vname or sname
+        if not target_name:
+            continue
+        ok_e, dl_b, ul_b, _ = esxi_manager.get_vm_network_stats_on_esxi(e_ip, e_port, e_user, e_pass, target_name)
+        if ok_e:
+            c.execute(
+                "UPDATE servers SET last_esxi_rx_bytes=?, last_esxi_tx_bytes=?, updated_at=? WHERE id=?",
+                (dl_b, ul_b, now_iso, sid),
+            )
+            synced += 1
+    conn.commit()
+    conn.close()
+    invalidate_servers_cache()
+    logging.info(f"Admin resynced ESXi traffic baseline for {synced} servers.")
+    return redirect(url_for("manage_servers", resync_ok=synced))
+
+
 @app.route("/servers/<int:server_id>/limit", methods=["POST"])
 @owner_required
 def update_server_limit(server_id):
