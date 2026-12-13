@@ -118,7 +118,33 @@ if not os.path.exists(".env"):
 
 load_dotenv()
 
-app.secret_key = os.getenv("SECRET_KEY", "change_this_secret_key_in_production")
+def _load_or_create_secret_key() -> str:
+    env_key = (os.getenv("SECRET_KEY") or "").strip()
+    if env_key and env_key != "change_this_secret_key_in_production" and len(env_key) >= 24:
+        return env_key
+    secret_file = ".flask_secret"
+    if os.path.exists(secret_file):
+        try:
+            with open(secret_file, "r", encoding="utf-8") as sf:
+                saved = sf.read().strip()
+                if len(saved) >= 32:
+                    return saved
+        except Exception:
+            pass
+    new_key = secrets.token_hex(32)
+    try:
+        with open(secret_file, "w", encoding="utf-8") as sf:
+            sf.write(new_key)
+        os.chmod(secret_file, 0o600)
+    except Exception:
+        pass
+    return new_key
+
+
+app.secret_key = _load_or_create_secret_key()
+app.config["SESSION_COOKIE_NAME"] = "ironcore_sid"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 ADMIN_CHAT_ID = str(os.getenv("ADMIN_CHAT_ID", "")).strip()
 EMAIL_FROM = os.getenv("EMAIL_FROM", "")
@@ -2198,6 +2224,10 @@ def login():
     if request.args.get("banned") == "1":
         error_msg = "🚫 حساب کاربری شما توسط مدیریت مسدود (بن) شده است و امکان ورود به پنل وجود ندارد."
     if request.method == "POST":
+        login_ip = get_client_ip() or "unknown"
+        if not _check_form_rate_limit(f"login:{login_ip}", max_hits=10, window_sec=600.0):
+            error_msg = "⛔ تعداد تلاش‌های ورود از آی‌پی شما بیش از حد مجاز است. لطفاً ۱۰ دقیقه دیگر مجدداً تلاش کنید."
+            return render_template("login.html", error_msg=error_msg)
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         conn = get_db_connection()
@@ -2335,14 +2365,19 @@ def register():
             error_msg = cap_err
         elif not _check_form_rate_limit(f"reg:{client_ip}", max_hits=5, window_sec=600.0):
             error_msg = "تعداد تلاش‌های ثبت‌نام از این آی‌پی بیش از حد مجاز است. لطفاً ۱۰ دقیقه دیگر تلاش کنید."
+        elif contains_malicious_payload(full_name, username, telegram_chat_id):
+            record_attack_strike(client_ip, source="register")
+            error_msg = "ورودی شما حاوی کاراکتر یا اسکریپت غیرمجاز است."
         elif len(full_name) < 3:
             error_msg = "لطفاً نام و نام خانوادگی خود را به صورت کامل وارد کنید."
-        elif len(username) < 3 or len(password) < 4:
-            error_msg = "نام کاربری باید حداقل ۳ کاراکتر و رمز عبور حداقل ۴ کاراکتر باشد."
+        elif not validate_public_username(username)[0]:
+            error_msg = validate_public_username(username)[1]
+        elif len(password) < 4:
+            error_msg = "رمز عبور باید حداقل ۴ کاراکتر باشد."
         else:
             conn = get_db_connection()
             c = conn.cursor()
-            c.execute("SELECT id FROM users WHERE username=?", (username,))
+            c.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?)", (username,))
             if c.fetchone():
                 conn.close()
                 error_msg = "این نام کاربری قبلاً ثبت شده است."
@@ -3312,6 +3347,9 @@ def tickets_page():
             error_msg = cap_err
         elif not is_staff_sender and not _check_form_rate_limit(tkt_rate_key, max_hits=5, window_sec=600.0):
             error_msg = "تعداد تیکت‌های ثبت‌شده شما در ۱۰ دقیقه اخیر بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید."
+        elif contains_malicious_payload(subject, message):
+            record_attack_strike(get_client_ip(), source="ticket_create")
+            error_msg = "⛔ عنوان یا متن تیکت حاوی کد یا اسکریپت غیرمجاز است و ثبت نشد."
         elif subject and message:
             now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
             if is_staff_sender:
@@ -3655,6 +3693,10 @@ def ticket_detail_page(ticket_id):
                 if ok_f:
                     attach_name = res_f
 
+            if msg_text and not is_staff and contains_malicious_payload(msg_text):
+                record_attack_strike(get_client_ip(), source="ticket_reply")
+                conn.close()
+                return redirect(url_for("ticket_detail_page", ticket_id=ticket_id, err="xss"))
             if msg_text:
                 if is_staff:
                     sender_role = "admin"
@@ -4078,9 +4120,70 @@ _LIVE_CHAT_RATE_LOCK = threading.Lock()
 _LIVE_CHAT_RATE_WINDOW = {}
 
 _SCANNER_PROBE_RE = re.compile(
-    r"(?:<\s*script\b|onerror\s*=|onload\s*=|<\s*svg\b[^>]*on\w+\s*=|<\s*img\b[^>]*on\w+\s*=|'\s*or\s*'1'\s*=\s*'1|\bunion\s+select\b|\{\{\s*7\s*\*\s*7\s*\}\}|\$\{\s*7\s*\*\s*7\s*\}|<%=\s*7\s*\*\s*7\s*%>)",
-    re.IGNORECASE,
+    r"(?:"
+    r"<\s*/?\s*(?:script|iframe|object|embed|applet|form|meta|link|style|svg|math)\b"
+    r"|\bon(?:error|load|click|mouseover|mouseenter|focus|blur|input|change|submit|toggle|animationstart)\s*="
+    r"|javascript\s*:|vbscript\s*:|data\s*:\s*text/html"
+    r"|\b(?:document\.cookie|window\.location|eval\s*\(|alert\s*\(|prompt\s*\(|confirm\s*\()"
+    r"""|'\s*or\s*'1'\s*=\s*'1|'\s*or\s*1\s*=\s*1|"\s*or\s*"1"\s*=\s*"1"""
+    r"|\bunion\s+(?:all\s+)?select\b|\b(?:sleep|benchmark)\s*\(|\binformation_schema\b|\bsqlite_master\b"
+    r"|\{\{.*?(?:7\s*\*\s*7|config|self|__class__|__mro__|__subclasses__|__globals__).*?\}\}"
+    r"|\$\{\s*7\s*\*\s*7\s*\}|<%=\s*7\s*\*\s*7\s*%>|\.\./\.\./"
+    r")",
+    re.IGNORECASE | re.DOTALL,
 )
+
+_ATTACK_STRIKE_LOCK = threading.Lock()
+_ATTACK_STRIKES = {}
+
+_RESERVED_USERNAME_ROOTS = {
+    "admin", "administrator", "marmmr", "root", "owner", "superuser", "supervisor",
+    "support", "staff", "sales", "billing", "manager", "mod", "moderator",
+    "system", "sysadmin", "security", "webmaster", "hostmaster", "postmaster",
+    "operator", "official", "ironcore", "cloudcube", "xmonitor", "helpdesk",
+    "noreply", "superuser", "panel", "server", "master", "ceo", "founder",
+}
+_LEET_TRANS = str.maketrans("013457@$", "oieastas")
+_USERNAME_VALID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9._-]{2,31}$")
+
+
+def validate_public_username(username: str) -> tuple[bool, str]:
+    """Blocks invalid, reserved, or lookalike usernames (admin, marmmr, root, ADM1N, etc.)."""
+    u = (username or "").strip()
+    if not _USERNAME_VALID_RE.match(u):
+        return False, "نام کاربری باید با حرف انگلیسی شروع شود و فقط شامل حروف انگلیسی، عدد، نقطه، خط تیره یا آندرلاین (۳ تا ۳۲ کاراکتر) باشد."
+    u_low = u.lower()
+    u_norm = re.sub(r"[^a-z]", "", u_low.translate(_LEET_TRANS))
+    for bad in _RESERVED_USERNAME_ROOTS:
+        if u_low == bad or u_norm == bad or bad in u_norm:
+            return False, "این نام کاربری جزو نام‌های رزرو شده و سیستمی است و امکان ثبت آن وجود ندارد."
+    return True, "OK"
+
+
+def contains_malicious_payload(*texts) -> bool:
+    for t in texts:
+        if t and _SCANNER_PROBE_RE.search(str(t)):
+            return True
+    return False
+
+
+def record_attack_strike(ip_str: str, source: str = "WAF") -> bool:
+    """Records an attack probe strike for an IP; auto-bans on panel & server firewall after 3 strikes in 10m."""
+    if not ip_str:
+        return False
+    now_ts = time.time()
+    auto_ban = False
+    with _ATTACK_STRIKE_LOCK:
+        hist = [t for t in _ATTACK_STRIKES.get(ip_str, []) if now_ts - t < 600.0]
+        hist.append(now_ts)
+        _ATTACK_STRIKES[ip_str] = hist
+        if len(hist) >= 3:
+            auto_ban = True
+            _ATTACK_STRIKES.pop(ip_str, None)
+    if auto_ban:
+        logging.warning(f"Auto-banning repeat attacker IP={ip_str} triggered by {source}")
+        ban_ip_on_server(ip_str, reason=f"بن خودکار سیستم ضدنفوذ ({source})", banned_by="Auto-WAF")
+    return auto_ban
 
 
 def get_client_ip() -> str:
@@ -4231,6 +4334,48 @@ def block_banned_ips():
             if client_ip in _BANNED_IP_CACHE:
                 return jsonify({"ok": False, "error": "Access denied."}), 403
 
+    # Global lightweight WAF for query string & non-admin form/JSON probes
+    path = request.path or ""
+    if not path.startswith("/static/"):
+        qs = request.query_string.decode("utf-8", errors="ignore")
+        if qs and contains_malicious_payload(qs):
+            logging.warning(f"WAF blocked malicious query from IP={client_ip} path={path}")
+            record_attack_strike(client_ip, source=f"Query:{path}")
+            return jsonify({"ok": False, "error": "درخواست غیرمجاز امنیتی مسدود شد."}), 403
+        if request.method in ("POST", "PUT", "PATCH") and session.get("role") not in ("admin", "owner"):
+            vals = []
+            if request.form:
+                for k, v in request.form.items():
+                    if k not in ("password", "new_password", "confirm_password"):
+                        vals.append(v)
+            elif request.is_json:
+                jdata = request.get_json(silent=True)
+                if isinstance(jdata, dict):
+                    for k, v in jdata.items():
+                        if k not in ("password", "new_password") and isinstance(v, str):
+                            vals.append(v)
+            if vals and contains_malicious_payload(*vals):
+                logging.warning(f"WAF blocked malicious payload from IP={client_ip} path={path}")
+                record_attack_strike(client_ip, source=f"POST:{path}")
+                if request.is_json or path.startswith("/api/"):
+                    return jsonify({"ok": False, "error": "درخواست شما حاوی کد یا اسکریپت غیرمجاز است و مسدود شد."}), 400
+                return Response(
+                    "<h3>⛔ درخواست شما حاوی کد یا اسکریپت غیرمجاز شناسایی شد و مسدود گردید.</h3>",
+                    status=400,
+                    mimetype="text/html; charset=utf-8",
+                )
+
+
+@app.after_request
+def apply_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers.pop("Server", None)
+    return response
+
 
 @app.route("/api/live_chat/send", methods=["POST"])
 def api_live_chat_send():
@@ -4264,9 +4409,10 @@ def api_live_chat_send():
         v_name = (data.get("visitor_name") or "مهمان سایت").strip()[:60]
         v_contact = (data.get("visitor_contact") or "").strip()[:80]
 
-    if _SCANNER_PROBE_RE.search(msg_text) or _SCANNER_PROBE_RE.search(v_name) or _SCANNER_PROBE_RE.search(v_contact):
+    if contains_malicious_payload(msg_text, v_name, v_contact):
         logging.warning(f"Blocked live chat probe from IP={visitor_ip}: name={v_name!r}")
-        return jsonify({"ok": False, "error": "پیام شما حاوی الگوهای غیرمجاز امنیتی است و ارسال نشد."}), 400
+        record_attack_strike(visitor_ip, source="live_chat")
+        return jsonify({"ok": False, "error": "پیام شما حاوی کد یا اسکریپت غیرمجاز است و ارسال نشد."}), 400
 
     now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db_connection()
@@ -4331,7 +4477,10 @@ def api_live_chat_send():
 @app.route("/api/live_chat/messages", methods=["GET"])
 def api_live_chat_messages():
     token = (request.args.get("token") or "").strip()
-    after_id = int(request.args.get("after_id", 0) or 0)
+    try:
+        after_id = int(request.args.get("after_id", 0) or 0)
+    except (TypeError, ValueError):
+        after_id = 0
     if not token:
         return jsonify({"ok": True, "messages": []})
     conn = get_db_connection()
