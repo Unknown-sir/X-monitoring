@@ -731,10 +731,7 @@ def init_db():
     m_row = c.fetchone()
     if m_row and (not m_row[1] or verify_password(m_row[1], "ChangeMeOwner123!")):
         c.execute("UPDATE users SET password=?, role='owner', active=1 WHERE id=?", (_OWNER_DEFAULT_PW_HASH, m_row[0]))
-    c.execute(
-        "INSERT OR IGNORE INTO users (username, password, role, telegram_chat_id, active) VALUES (?, ?, ?, ?, ?)",
-        ("admin", generate_password_hash("admin123"), "admin", default_admin_chat, 1),
-    )
+    # Security: never auto-create a default admin/admin123 account.
     conn.commit()
     conn.close()
 
@@ -1060,15 +1057,25 @@ def login_required(f):
         try:
             conn = get_db_connection()
             c = conn.cursor()
-            c.execute("SELECT COALESCE(is_banned, 0), COALESCE(active, 1) FROM users WHERE id=?", (session["user_id"],))
+            c.execute(
+                "SELECT username, role, COALESCE(is_banned, 0), COALESCE(active, 1) FROM users WHERE id=?",
+                (session["user_id"],),
+            )
             urow = c.fetchone()
             conn.close()
-            if not urow or int(urow[0] or 0) == 1 or int(urow[1] or 0) != 1:
-                was_banned = bool(urow and int(urow[0] or 0) == 1)
+            if (
+                not urow
+                or int(urow[2] or 0) == 1
+                or int(urow[3] or 0) != 1
+                or urow[0] != session.get("username")
+                or urow[1] != session.get("role")
+            ):
+                was_banned = bool(urow and int(urow[2] or 0) == 1)
                 session.clear()
                 return redirect(url_for("login", banned=1) if was_banned else url_for("login"))
         except Exception:
-            pass
+            session.clear()
+            return redirect(url_for("login"))
         return f(*args, **kwargs)
 
     return decorated_function
@@ -4334,6 +4341,18 @@ def block_banned_ips():
             if client_ip in _BANNED_IP_CACHE:
                 return jsonify({"ok": False, "error": "Access denied."}), 403
 
+    # Same-Origin CSRF guard for authenticated state-changing requests
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and session.get("user_id"):
+        req_host = (request.host or "").split(":")[0].lower()
+        origin_hdr = (request.headers.get("Origin") or "").strip()
+        referer_hdr = (request.headers.get("Referer") or "").strip()
+        check_url = origin_hdr or referer_hdr
+        if check_url:
+            m_host = re.match(r"^https?://([^/:]+)", check_url, re.IGNORECASE)
+            if m_host and m_host.group(1).lower() != req_host:
+                logging.warning(f"Blocked cross-origin CSRF POST from {check_url} to {req_host} (IP={client_ip})")
+                return jsonify({"ok": False, "error": "درخواست بین‌دامنه‌ای (CSRF) مسدود شد."}), 403
+
     # Global lightweight WAF for query string & non-admin form/JSON probes
     path = request.path or ""
     if not path.startswith("/static/"):
@@ -6148,7 +6167,8 @@ def add_user_page():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "").strip()
         role = request.form.get("role", "user").strip()
-        if role not in ("user", "support", "sales", "admin"):
+        allowed_roles = ("user", "support", "sales", "admin") if session.get("role") == "owner" else ("user", "support", "sales")
+        if role not in allowed_roles:
             role = "user"
         telegram_chat_id = request.form.get("telegram_chat_id", "").strip()
         try:
@@ -6165,7 +6185,7 @@ def add_user_page():
         if username and password and username != "marmmr":
             conn = get_db_connection()
             c = conn.cursor()
-            c.execute("SELECT id FROM users WHERE username=?", (username,))
+            c.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?)", (username,))
             if c.fetchone():
                 conn.close()
                 error_msg = "این نام کاربری قبلاً در سیستم ثبت شده است."
@@ -6177,6 +6197,23 @@ def add_user_page():
                 )
                 conn.commit()
                 conn.close()
+                if role in ("admin", "support", "sales"):
+                    cfg_al = get_system_settings()
+                    if cfg_al.get("admin_chat_id"):
+                        tg_api_request(
+                            "sendMessage",
+                            data={
+                                "chat_id": cfg_al["admin_chat_id"],
+                                "text": (
+                                    f"🛡️ *هشدار امنیتی: ساخت اکانت مدیریتی جدید*\n\n"
+                                    f"👤 *نام کاربری جدید:* `{username}`\n"
+                                    f"🔑 *نقش:* `{role}`\n"
+                                    f"👨‍💻 *توسط:* `{session.get('username')}`\n"
+                                    f"🌐 *IP:* `{get_client_ip() or 'نامشخص'}`"
+                                ),
+                                "parse_mode": "Markdown",
+                            },
+                        )
                 return redirect(url_for("manage_users"))
     return render_template(
         "add_user.html",
@@ -6502,7 +6539,9 @@ def manage_users():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "").strip()
         role = request.form.get("role", "user").strip()
-        if role not in ("user", "support", "sales", "admin"):
+        is_owner_actor = session.get("role") == "owner"
+        allowed_roles = ("user", "support", "sales", "admin") if is_owner_actor else ("user", "support", "sales")
+        if role not in allowed_roles:
             role = "user"
         telegram_chat_id = request.form.get("telegram_chat_id", "").strip()
         try:
@@ -6516,7 +6555,12 @@ def manage_users():
             selected_perms = list(ROLE_DEFAULT_PERMS.get(role, ROLE_DEFAULT_PERMS["user"]))
         perms_json = json.dumps(selected_perms)
 
-        if role != "owner" and username != "marmmr":
+        c.execute("SELECT username, role FROM users WHERE id=?", (user_id,))
+        target_u = c.fetchone()
+        target_role = target_u[1] if target_u else "user"
+        can_edit_target = target_u and target_u[0] != "marmmr" and target_role != "owner" and (is_owner_actor or target_role != "admin")
+
+        if can_edit_target and role != "owner" and username.lower() != "marmmr":
             if password:
                 c.execute(
                     "UPDATE users SET username=?, password=?, role=?, telegram_chat_id=?, wallet_balance=?, permissions=? WHERE id=?",
@@ -6528,6 +6572,22 @@ def manage_users():
                     (username, role, telegram_chat_id, wallet_balance, perms_json, user_id),
                 )
             conn.commit()
+            if role == "admin" and target_role != "admin":
+                cfg_al = get_system_settings()
+                if cfg_al.get("admin_chat_id"):
+                    tg_api_request(
+                        "sendMessage",
+                        data={
+                            "chat_id": cfg_al["admin_chat_id"],
+                            "text": (
+                                f"🛡️ *هشدار امنیتی: ارتقای کاربر به ادمین*\n\n"
+                                f"👤 *کاربر:* `{username}` (#{user_id})\n"
+                                f"👨‍💻 *توسط:* `{session.get('username')}`\n"
+                                f"🌐 *IP:* `{get_client_ip() or 'نامشخص'}`"
+                            ),
+                            "parse_mode": "Markdown",
+                        },
+                    )
         conn.close()
         return redirect(url_for("manage_users"))
 
