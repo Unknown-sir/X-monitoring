@@ -2339,6 +2339,7 @@ def captcha_svg(scope):
 
 def verify_captcha(scope: str, raw_input: str, honeypot_val: str = "") -> tuple[bool, str]:
     if (honeypot_val or "").strip():
+        record_attack_strike(get_client_ip(), source=f"HoneypotForm:{scope}", immediate=True)
         return False, "درخواست نامعتبر شناسایی شد."
     saved = session.pop(f"captcha_{scope}", None)
     if not saved or not isinstance(saved, dict):
@@ -2373,7 +2374,7 @@ def register():
         elif not _check_form_rate_limit(f"reg:{client_ip}", max_hits=5, window_sec=600.0):
             error_msg = "تعداد تلاش‌های ثبت‌نام از این آی‌پی بیش از حد مجاز است. لطفاً ۱۰ دقیقه دیگر تلاش کنید."
         elif contains_malicious_payload(full_name, username, telegram_chat_id):
-            record_attack_strike(client_ip, source="register")
+            record_attack_strike(client_ip, source="register", immediate=True)
             error_msg = "ورودی شما حاوی کاراکتر یا اسکریپت غیرمجاز است."
         elif len(full_name) < 3:
             error_msg = "لطفاً نام و نام خانوادگی خود را به صورت کامل وارد کنید."
@@ -3355,7 +3356,7 @@ def tickets_page():
         elif not is_staff_sender and not _check_form_rate_limit(tkt_rate_key, max_hits=5, window_sec=600.0):
             error_msg = "تعداد تیکت‌های ثبت‌شده شما در ۱۰ دقیقه اخیر بیش از حد مجاز است. لطفاً کمی بعد تلاش کنید."
         elif contains_malicious_payload(subject, message):
-            record_attack_strike(get_client_ip(), source="ticket_create")
+            record_attack_strike(get_client_ip(), source="ticket_create", immediate=True)
             error_msg = "⛔ عنوان یا متن تیکت حاوی کد یا اسکریپت غیرمجاز است و ثبت نشد."
         elif subject and message:
             now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
@@ -3701,7 +3702,7 @@ def ticket_detail_page(ticket_id):
                     attach_name = res_f
 
             if msg_text and not is_staff and contains_malicious_payload(msg_text):
-                record_attack_strike(get_client_ip(), source="ticket_reply")
+                record_attack_strike(get_client_ip(), source="ticket_reply", immediate=True)
                 conn.close()
                 return redirect(url_for("ticket_detail_page", ticket_id=ticket_id, err="xss"))
             if msg_text:
@@ -4174,22 +4175,43 @@ def contains_malicious_payload(*texts) -> bool:
     return False
 
 
-def record_attack_strike(ip_str: str, source: str = "WAF") -> bool:
-    """Records an attack probe strike for an IP; auto-bans on panel & server firewall after 3 strikes in 10m."""
+def record_attack_strike(ip_str: str, source: str = "WAF", immediate: bool = False) -> bool:
+    """Records an attack strike for an IP; auto-bans immediately on high-confidence hits or after 2 strikes in 10m."""
     if not ip_str:
         return False
     now_ts = time.time()
-    auto_ban = False
-    with _ATTACK_STRIKE_LOCK:
-        hist = [t for t in _ATTACK_STRIKES.get(ip_str, []) if now_ts - t < 600.0]
-        hist.append(now_ts)
-        _ATTACK_STRIKES[ip_str] = hist
-        if len(hist) >= 3:
-            auto_ban = True
-            _ATTACK_STRIKES.pop(ip_str, None)
+    auto_ban = bool(immediate)
+    if not auto_ban:
+        with _ATTACK_STRIKE_LOCK:
+            hist = [t for t in _ATTACK_STRIKES.get(ip_str, []) if now_ts - t < 600.0]
+            hist.append(now_ts)
+            _ATTACK_STRIKES[ip_str] = hist
+            if len(hist) >= 2:
+                auto_ban = True
+                _ATTACK_STRIKES.pop(ip_str, None)
     if auto_ban:
-        logging.warning(f"Auto-banning repeat attacker IP={ip_str} triggered by {source}")
-        ban_ip_on_server(ip_str, reason=f"بن خودکار سیستم ضدنفوذ ({source})", banned_by="Auto-WAF")
+        logging.warning(f"Auto-banning attacker IP={ip_str} triggered by {source}")
+        ok_b, b_msg = ban_ip_on_server(ip_str, reason=f"بن خودکار سیستم ضدنفوذ ({source})", banned_by="Auto-WAF")
+        if ok_b:
+            try:
+                cfg_w = get_system_settings()
+                if cfg_w.get("admin_chat_id"):
+                    tg_api_request(
+                        "sendMessage",
+                        data={
+                            "chat_id": cfg_w["admin_chat_id"],
+                            "text": (
+                                f"🛡️ *مسدودسازی خودکار مهاجم (Auto-WAF)*\n\n"
+                                f"🌐 *IP:* `{ip_str}`\n"
+                                f"📍 *بخش:* `{source}`\n"
+                                f"📌 *وضعیت:* {b_msg}\n\n"
+                                f"برای رفع مسدودیت در صورت نیاز: `/unban {ip_str}`"
+                            ),
+                            "parse_mode": "Markdown",
+                        },
+                    )
+            except Exception:
+                pass
     return auto_ban
 
 
@@ -4355,6 +4377,15 @@ def block_banned_ips():
 
     # Global lightweight WAF for query string & non-admin form/JSON probes
     path = request.path or ""
+    path_low = path.lower()
+    _HONEYPOT_PATHS = (
+        "/.env", "/wp-login.php", "/wp-admin", "/xmlrpc.php", "/phpmyadmin",
+        "/pma", "/admin.php", "/config.php", "/shell.php", "/.git/config",
+    )
+    if any(path_low == hp or path_low.startswith(hp + "/") for hp in _HONEYPOT_PATHS):
+        logging.warning(f"Honeypot trap triggered by IP={client_ip} path={path}")
+        record_attack_strike(client_ip, source=f"Honeypot:{path}", immediate=True)
+        return jsonify({"ok": False, "error": "Access denied."}), 403
     if not path.startswith("/static/"):
         qs = request.query_string.decode("utf-8", errors="ignore")
         if qs and contains_malicious_payload(qs):
@@ -4430,7 +4461,7 @@ def api_live_chat_send():
 
     if contains_malicious_payload(msg_text, v_name, v_contact):
         logging.warning(f"Blocked live chat probe from IP={visitor_ip}: name={v_name!r}")
-        record_attack_strike(visitor_ip, source="live_chat")
+        record_attack_strike(visitor_ip, source="live_chat", immediate=True)
         return jsonify({"ok": False, "error": "پیام شما حاوی کد یا اسکریپت غیرمجاز است و ارسال نشد."}), 400
 
     now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
