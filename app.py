@@ -29,7 +29,9 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import socket
 import esxi_manager
+from hypervisor_adapter import get_hypervisor_adapter
 
 # بارگذاری متغیرهای محیطی
 load_dotenv()
@@ -74,7 +76,7 @@ app.jinja_env.filters["jalali"] = to_jalali_str
 
 RECEIPT_UPLOAD_DIR = os.path.join("static", "uploads", "receipts")
 os.makedirs(RECEIPT_UPLOAD_DIR, exist_ok=True)
-DEFAULT_TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "socks5://CBZBWfWxTa:YZSIy26WQC@sub.rskhi.ir:12012")
+DEFAULT_TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "").strip()
 
 # تنظیمات لاگ
 logging.basicConfig(
@@ -100,11 +102,17 @@ def invalidate_servers_cache():
 
 
 DEFAULT_ENV = {
-    "SECRET_KEY": "change_this_secret_key_in_production",
-    "TELEGRAM_TOKEN": "YOUR_BOT_TOKEN",
-    "ADMIN_CHAT_ID": "YOUR_CHAT_ID",
-    "EMAIL_FROM": "YOUR_E-MAIL",
-    "EMAIL_PASSWORD": "Email_password",
+    "SECRET_KEY": "",
+    "OWNER_USERNAME": "owner_admin",
+    "OWNER_INITIAL_PASSWORD": "",
+    "OWNER_PASSWORD_HASH": "",
+    "TELEGRAM_TOKEN": "",
+    "ADMIN_CHAT_ID": "",
+    "TELEGRAM_PROXY": "",
+    "SSH_KNOWN_HOSTS_PATH": "/etc/ironcore/known_hosts",
+    "HYPERVISOR_PROVIDER": "esxi",
+    "EMAIL_FROM": "",
+    "EMAIL_PASSWORD": "",
     "SMTP_SERVER": "smtp.mailersend.net",
     "SMTP_PORT": "587",
     "DB_PASSWORD": "",
@@ -113,8 +121,13 @@ DEFAULT_ENV = {
 if not os.path.exists(".env"):
     with open(".env", "w", encoding="utf-8") as f:
         for key, value in DEFAULT_ENV.items():
-            f.write(f"{key}={value}\n")
-    logging.info("فایل .env با مقادیر پیش‌فرض ساخته شد.")
+            eff_val = secrets.token_hex(32) if key == "SECRET_KEY" else value
+            f.write(f"{key}={eff_val}\n")
+    try:
+        os.chmod(".env", 0o600)
+    except OSError:
+        pass
+    logging.info("فایل .env با کلید امنیتی تصادفی ساخته شد.")
 
 load_dotenv()
 
@@ -156,10 +169,40 @@ except ValueError:
     SMTP_PORT = 587
 CONFIG_FILE = "config.json"
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
-_OWNER_DEFAULT_PW_HASH = "pbkdf2:sha256:600000$cCube9xK7mP2qR4v$fed998f6cedb57ed6ce2a69e91fbeab6fc93431ed7b891130086c52f41673f25"
+OWNER_USERNAME = (os.getenv("OWNER_USERNAME") or "owner_admin").strip() or "owner_admin"
+
+
+def needs_password_rehash(stored_password: str) -> bool:
+    """Returns True if stored_password is still legacy plain-text and must be migrated to a secure hash."""
+    if not stored_password:
+        return True
+    return not str(stored_password).startswith(("scrypt:", "pbkdf2:"))
+
+
+def _resolve_owner_initial_password_hash() -> str:
+    """
+    Resolves initial owner password hash strictly from environment variables:
+      1. OWNER_PASSWORD_HASH (pre-hashed scrypt:/pbkdf2: string)
+      2. OWNER_INITIAL_PASSWORD (hashed securely via Werkzeug)
+      3. Fallback: generates a one-time random strong password (never hardcoded in source).
+    """
+    pre_hash = (os.getenv("OWNER_PASSWORD_HASH") or "").strip()
+    if pre_hash.startswith(("scrypt:", "pbkdf2:")):
+        return pre_hash
+    init_plain = (os.getenv("OWNER_INITIAL_PASSWORD") or "").strip()
+    if init_plain:
+        return generate_password_hash(init_plain)
+    generated = secrets.token_urlsafe(18)
+    logging.warning(
+        "OWNER_INITIAL_PASSWORD/OWNER_PASSWORD_HASH not set; created owner '%s' with a random unrecoverable password. "
+        "Set OWNER_INITIAL_PASSWORD in .env and reset via CLI/DB if needed.",
+        OWNER_USERNAME,
+    )
+    return generate_password_hash(generated)
 
 
 def verify_password(stored_password: str, provided_password: str) -> bool:
+    """Constant-time verification supporting scrypt/pbkdf2 hashes and safe legacy plain-text migration."""
     if not stored_password or provided_password is None:
         return False
     if stored_password.startswith("pbkdf2:sha256:"):
@@ -171,11 +214,12 @@ def verify_password(stored_password: str, provided_password: str) -> bool:
                 expected_hex = parts[2]
                 calc_hex = hashlib.pbkdf2_hmac("sha256", provided_password.encode("utf-8"), salt.encode("utf-8"), iters).hex()
                 return secrets.compare_digest(calc_hex, expected_hex)
-        except Exception:
+        except (ValueError, TypeError):
             pass
     if stored_password.startswith(("scrypt:", "pbkdf2:")):
         return check_password_hash(stored_password, provided_password)
-    return stored_password == provided_password
+    # Legacy plain-text fallback (upgraded to secure hash immediately on login)
+    return secrets.compare_digest(str(stored_password), str(provided_password))
 
 
 def detect_iface(ssh) -> str:
@@ -721,16 +765,20 @@ def init_db():
             dp,
         )
 
-    default_admin_chat = ADMIN_CHAT_ID if ADMIN_CHAT_ID and ADMIN_CHAT_ID != "YOUR_CHAT_ID" else "" 
-    c.execute(
-        "INSERT OR IGNORE INTO users (username, password, role, telegram_chat_id, active) VALUES (?, ?, ?, ?, ?)",
-        ("marmmr", _OWNER_DEFAULT_PW_HASH, "owner", default_admin_chat, 1),
-    )
-    # Upgrade existing marmmr account if it still has the old placeholder password
-    c.execute("SELECT id, password FROM users WHERE username='marmmr'")
+    default_admin_chat = ADMIN_CHAT_ID if ADMIN_CHAT_ID and ADMIN_CHAT_ID != "YOUR_CHAT_ID" else ""
+    c.execute("SELECT id, password FROM users WHERE role='owner' OR username=? ORDER BY id ASC LIMIT 1", (OWNER_USERNAME,))
     m_row = c.fetchone()
-    if m_row and (not m_row[1] or verify_password(m_row[1], "ChangeMeOwner123!")):
-        c.execute("UPDATE users SET password=?, role='owner', active=1 WHERE id=?", (_OWNER_DEFAULT_PW_HASH, m_row[0]))
+    if not m_row:
+        owner_pw_hash = _resolve_owner_initial_password_hash()
+        c.execute(
+            "INSERT OR IGNORE INTO users (username, password, role, telegram_chat_id, active) VALUES (?, ?, ?, ?, ?)",
+            (OWNER_USERNAME, owner_pw_hash, "owner", default_admin_chat, 1),
+        )
+    elif not m_row[1]:
+        c.execute(
+            "UPDATE users SET password=?, role='owner', active=1 WHERE id=?",
+            (_resolve_owner_initial_password_hash(), m_row[0]),
+        )
     # Security: never auto-create a default admin/admin123 account.
     conn.commit()
     conn.close()
@@ -860,7 +908,7 @@ def get_user_permissions_set(user_id: int | None, role: str | None = None) -> se
         return set()
     uname, db_role, perms_raw = row[0], (row[1] or role or "user"), row[2]
     # Owner and default main admin ('marmmr' or 'admin' when no custom restriction is set)
-    if db_role == "owner" or uname == "marmmr":
+    if db_role == "owner" or uname == OWNER_USERNAME:
         return set(ALL_MODULE_KEYS)
     if perms_raw:
         try:
@@ -1010,7 +1058,7 @@ def ban_or_unban_user(uid: int, ban: bool = True, reason: str = "", actor: str =
         conn.close()
         return False, "کاربر یافت نشد."
     uname, urole, tg_cid = u_row[1], u_row[2], (u_row[3] or "").strip()
-    if ban and (urole == "owner" or uname == "marmmr"):
+    if ban and (urole == "owner" or uname == OWNER_USERNAME):
         conn.close()
         return False, "امکان بن کردن مالک سیستم وجود ندارد."
     now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
@@ -1096,7 +1144,7 @@ def owner_required(f):
     @wraps(f)
     @login_required
     def decorated_function(*args, **kwargs):
-        if session.get("role") != "owner" and session.get("username") != "marmmr":
+        if session.get("role") != "owner" and session.get("username") != OWNER_USERNAME:
             return redirect(url_for("dashboard"))
         return f(*args, **kwargs)
 
@@ -1243,14 +1291,27 @@ def tg_api_request(method: str, data: dict | None = None, files: dict | None = N
     token = (cfg.get("telegram_bot_token") or "").strip()
     if not token or token == "YOUR_BOT_TOKEN":
         return {"ok": False, "description": "Telegram bot token not configured"}
-    proxies = normalize_proxy_for_requests(cfg.get("telegram_proxy"))
+    proxy_raw = cfg.get("telegram_proxy") or ""
+    proxies = normalize_proxy_for_requests(proxy_raw)
     url = f"https://api.telegram.org/bot{token}/{method}"
     try:
-        resp = requests.post(url, data=data or {}, files=files, proxies=proxies, timeout=timeout)
+        resp = requests.post(url, data=data or {}, files=files, proxies=proxies, timeout=(min(8, timeout), timeout))
+        resp.raise_for_status()
         return resp.json()
-    except Exception as e:
-        logging.error(f"Telegram API error ({method}): {e}")
-        return {"ok": False, "description": str(e)}
+    except requests.exceptions.Timeout:
+        logging.warning("Telegram API timeout on method=%s (timeout=%ss)", method, timeout)
+        return {"ok": False, "description": "Telegram API request timed out"}
+    except requests.exceptions.ProxyError as exc:
+        safe_err = esxi_manager.redact_secrets(exc, [token, proxy_raw])
+        logging.error("Telegram proxy error on method=%s: %s", method, safe_err)
+        return {"ok": False, "description": safe_err}
+    except requests.exceptions.RequestException as exc:
+        safe_err = esxi_manager.redact_secrets(exc, [token, proxy_raw])
+        logging.error("Telegram API request error on method=%s: %s", method, safe_err)
+        return {"ok": False, "description": safe_err}
+    except ValueError as exc:
+        logging.error("Telegram API invalid JSON response on method=%s: %s", method, exc)
+        return {"ok": False, "description": "Invalid JSON from Telegram API"}
 
 
 def save_validated_receipt(file_storage, user_id: int) -> tuple[bool, str]:
@@ -2047,12 +2108,12 @@ def send_database_backup_to_owner(force: bool = False) -> tuple[bool, str]:
     # Find owner's telegram_chat_id (marmmr) first, fallback to admin_chat_id
     conn = get_db_connection()
     c = conn.cursor()
-    c.execute("SELECT telegram_chat_id FROM users WHERE username='marmmr' OR role='owner' ORDER BY id ASC LIMIT 1")
+    c.execute("SELECT telegram_chat_id FROM users WHERE role='owner' OR username=? ORDER BY id ASC LIMIT 1", (OWNER_USERNAME,))
     o_row = c.fetchone()
     conn.close()
     target_chat = (o_row[0].strip() if o_row and o_row[0] else "") or (cfg.get("admin_chat_id") or "").strip()
     if not target_chat or target_chat == "YOUR_CHAT_ID":
-        return False, "چت‌آیدی تلگرام مالک (marmmr) یا ادمین تنظیم نشده است."
+        return False, "چت‌آیدی تلگرام مالک یا ادمین تنظیم نشده است."
 
     # Create a safe consistent SQLite backup file
     backup_name = f"cloudcube_backup_{datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.db"
@@ -2256,7 +2317,7 @@ def login():
                 conn.close()
                 error_msg = "⛔ حساب کاربری شما غیرفعال است."
                 return render_template("login.html", error_msg=error_msg)
-            if not str(user[2]).startswith(("scrypt:", "pbkdf2:")):
+            if needs_password_rehash(user[2]):
                 c.execute("UPDATE users SET password=? WHERE id=?", (generate_password_hash(password), user[0]))
                 conn.commit()
             conn.close()
@@ -2706,16 +2767,21 @@ def user_power_action(server_id, action):
     if row:
         srv_ip, ssh_u, ssh_p, vmid, host_id, esxi_ip, esxi_port, esxi_u, esxi_p = row
         if host_id and vmid and esxi_ip:
-            esxi_manager.power_vm(esxi_ip, esxi_port, esxi_u, esxi_p, vmid, "reset" if action == "reboot" else action)
+            hv = get_hypervisor_adapter(host=esxi_ip, port=esxi_port, username=esxi_u, password=esxi_p)
+            hv.power_vm(vmid, action)
         elif action in ["reboot", "off"] and srv_ip:
+            ssh = None
             try:
-                ssh = paramiko.SSHClient()
-                ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                ssh.connect(srv_ip, username=ssh_u, password=ssh_p, timeout=8)
-                ssh.exec_command("sudo reboot" if action == "reboot" else "sudo shutdown -h now")
-                ssh.close()
-            except Exception:
-                pass
+                ssh = esxi_manager.get_ssh_client(srv_ip, port=22, user=ssh_u, password=ssh_p, timeout=8)
+                ssh.exec_command("sudo reboot" if action == "reboot" else "sudo shutdown -h now", timeout=8)
+            except (paramiko.SSHException, socket.timeout, OSError) as exc:
+                logging.warning("SSH power action '%s' failed on %s: %s", action, srv_ip, esxi_manager.redact_secrets(exc, [ssh_p or ""]))
+            finally:
+                if ssh is not None:
+                    try:
+                        ssh.close()
+                    except OSError:
+                        pass
         if action in ["on", "off"]:
             c.execute("UPDATE servers SET active=? WHERE id=?", (1 if action == "on" else 0, server_id))
             conn.commit()
@@ -3073,7 +3139,7 @@ def admin_kyc_page():
         """SELECT id, username, role, full_name, phone_number, national_id,
                   COALESCE(kyc_status, 'unverified'), COALESCE(kyc_required, 0), kyc_reject_reason, kyc_submitted_at,
                   COALESCE(is_banned, 0), ban_reason
-           FROM users WHERE username != 'marmmr'
+           FROM users WHERE role != 'owner'
            ORDER BY COALESCE(is_banned, 0) DESC, CASE WHEN kyc_status='pending' THEN 0 WHEN kyc_status='verified' THEN 1 ELSE 2 END ASC, id DESC"""
     )
     users_kyc = [
@@ -3600,7 +3666,7 @@ def admin_tickets_page():
         for r in c.fetchall()
     ]
 
-    c.execute("SELECT id, username, COALESCE(wallet_balance, 0) FROM users WHERE username != 'marmmr' ORDER BY username ASC")
+    c.execute("SELECT id, username, COALESCE(wallet_balance, 0) FROM users WHERE role != 'owner' ORDER BY username ASC")
     all_users = [{"id": r[0], "username": r[1], "wallet": r[2]} for r in c.fetchall()]
     conn.close()
 
@@ -4718,7 +4784,7 @@ def _run_domain_ssl_job(domain: str, ssl_email: str):
 
 @app.route("/api/admin/domain_ssl/start", methods=["POST"])
 def api_domain_ssl_start():
-    if session.get("role") != "owner" and session.get("username") != "marmmr":
+    if session.get("role") != "owner" and session.get("username") != OWNER_USERNAME:
         return jsonify({"ok": False, "error": "این بخش فقط مخصوص مالک (Owner) سیستم است."}), 403
     data = request.get_json(silent=True) or {}
     domain = (data.get("panel_domain") or "").strip().lower()
@@ -4745,7 +4811,7 @@ def api_domain_ssl_start():
 
 @app.route("/api/admin/domain_ssl/status", methods=["GET"])
 def api_domain_ssl_status():
-    if session.get("role") != "owner" and session.get("username") != "marmmr":
+    if session.get("role") != "owner" and session.get("username") != OWNER_USERNAME:
         return jsonify({"ok": False, "error": "دسترسی غیرمجاز"}), 403
     return jsonify({"ok": True, **DOMAIN_SSL_STATE})
 
@@ -4855,13 +4921,17 @@ def api_server_console_connect(server_id):
 
     use_pass = custom_pass or db_pass
     try:
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh.connect(ip, username=ssh_user or "root", password=use_pass, timeout=12)
+        ssh = esxi_manager.get_ssh_client(ip, port=22, user=ssh_user or "root", password=use_pass, timeout=12)
         chan = ssh.invoke_shell(term="xterm-256color", width=cols, height=rows)
         chan.settimeout(0.0)
-    except Exception as ex:
-        return jsonify({"ok": False, "error": f"خطا در اتصال به کنسول سرور ({ip}): {ex}"}), 400
+    except paramiko.BadHostKeyException:
+        return jsonify({"ok": False, "error": f"کلید میزبان (Host Key) سرور ({ip}) در known_hosts تایید نشد."}), 400
+    except paramiko.AuthenticationException:
+        return jsonify({"ok": False, "error": f"نام کاربری یا رمز عبور کنسول سرور ({ip}) اشتباه است."}), 400
+    except (paramiko.SSHException, socket.timeout, OSError) as ex:
+        safe_err = esxi_manager.redact_secrets(ex, [use_pass or ""])
+        logging.warning("Web console SSH connect failed for %s: %s", ip, safe_err)
+        return jsonify({"ok": False, "error": f"خطا در اتصال به کنسول سرور ({ip}): {safe_err}"}), 400
 
     csid = uuid.uuid4().hex
     with WEB_CONSOLE_LOCK:
@@ -5128,7 +5198,7 @@ def hourly_billing_and_test_worker():
                     conn.commit()
                 else:
                     if host_id and vmid and esxi_ip:
-                        esxi_manager.set_vnic_connection(esxi_ip, esxi_port, esxi_u, esxi_p, vmid, connected=False)
+                        get_hypervisor_adapter(host=esxi_ip, port=esxi_port, username=esxi_u, password=esxi_p).set_vnic_connection(vmid, connected=False)
                     c.execute("UPDATE servers SET is_suspended=1 WHERE id=?", (sid,))
                     msg = f"⛔ *اتمام موجودی کیف پول (سرور ساعتی):* سرور *{sname}* (`{sip}`) کاربر `{uname}` به دلیل کسری موجودی ({total_charge:,} ت) مسدود شد."
                     c.execute("INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'critical', ?, ?)", (sid, msg, now_iso))
@@ -5355,7 +5425,7 @@ def admin_settings_page():
                     set_system_setting(f_key, request.form.get(f_key, ""))
             msg = "تنظیمات درگاه کارت‌به‌کارت، ربات تلگرام و پروکسی با موفقیت ذخیره و به صورت زنده اعمال شد."
         elif action == "setup_domain_ssl":
-            if session.get("role") != "owner" and session.get("username") != "marmmr":
+            if session.get("role") != "owner" and session.get("username") != OWNER_USERNAME:
                 err = "⛔ این بخش فقط مخصوص مالک (Owner) سیستم است."
             else:
                 dom_in = request.form.get("panel_domain", "")
@@ -5779,7 +5849,7 @@ def create_vm_page():
         }
         for r in c.fetchall()
     ]
-    c.execute("SELECT id, username FROM users WHERE active=1 AND username != 'marmmr'")
+    c.execute("SELECT id, username FROM users WHERE active=1 AND role != 'owner'")
     users = c.fetchall()
     c.execute("SELECT id, ip_address, netmask, gateway, ipv6, ipv6_gateway, mac_address FROM ip_pool WHERE is_allocated=0 ORDER BY id ASC")
     free_ips = [
@@ -6213,7 +6283,7 @@ def add_user_page():
             selected_perms = list(ROLE_DEFAULT_PERMS.get(role, ROLE_DEFAULT_PERMS["user"]))
         perms_json = json.dumps(selected_perms)
 
-        if username and password and username != "marmmr":
+        if username and password and username != OWNER_USERNAME:
             conn = get_db_connection()
             c = conn.cursor()
             c.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?)", (username,))
@@ -6274,7 +6344,7 @@ def assign_server_page():
         conn.close()
         return redirect(url_for("assign_server_page"))
 
-    c.execute("SELECT id, username FROM users WHERE active=1 AND username != 'marmmr'")
+    c.execute("SELECT id, username FROM users WHERE active=1 AND role != 'owner'")
     users = c.fetchall()
     c.execute("SELECT id, name, ip FROM servers WHERE active=1 ORDER BY name ASC")
     servers = c.fetchall()
@@ -6520,16 +6590,20 @@ def reset_traffic(server_id):
     server = c.fetchone()
     if server:
         ip, username, password, vmid, is_suspended, esxi_ip, esxi_port, esxi_user, esxi_pass = server
+        ssh = None
         try:
-            ssh = paramiko.SSHClient()
-            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            ssh.connect(ip, username=username, password=password, timeout=10)
+            ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
             nic = detect_iface(ssh)
-            ssh.exec_command(f"vnstat -i {nic} --reset")
-            ssh.close()
-            logging.info(f"Traffic reset for server {ip}")
-        except Exception as e:
-            logging.error(f"Failed to reset traffic for {ip}: {str(e)}")
+            ssh.exec_command(f"vnstat -i {nic} --reset", timeout=10)
+            logging.info("Traffic reset for server %s", ip)
+        except (paramiko.SSHException, socket.timeout, OSError) as e:
+            logging.error("Failed to reset traffic for %s: %s", ip, esxi_manager.redact_secrets(e, [password or ""]))
+        finally:
+            if ssh is not None:
+                try:
+                    ssh.close()
+                except OSError:
+                    pass
 
         reset_date = datetime.datetime.now().strftime("%Y-%m")
         new_rx, new_tx = 0, 0
@@ -6589,9 +6663,9 @@ def manage_users():
         c.execute("SELECT username, role FROM users WHERE id=?", (user_id,))
         target_u = c.fetchone()
         target_role = target_u[1] if target_u else "user"
-        can_edit_target = target_u and target_u[0] != "marmmr" and target_role != "owner" and (is_owner_actor or target_role != "admin")
+        can_edit_target = target_u and target_u[0] != OWNER_USERNAME and target_role != "owner" and (is_owner_actor or target_role != "admin")
 
-        if can_edit_target and role != "owner" and username.lower() != "marmmr":
+        if can_edit_target and role != "owner" and username.lower() != OWNER_USERNAME.lower():
             if password:
                 c.execute(
                     "UPDATE users SET username=?, password=?, role=?, telegram_chat_id=?, wallet_balance=?, permissions=? WHERE id=?",
@@ -6622,7 +6696,7 @@ def manage_users():
         conn.close()
         return redirect(url_for("manage_users"))
 
-    c.execute("SELECT id, username, role, telegram_chat_id, active, COALESCE(wallet_balance, 0), permissions FROM users WHERE username != 'marmmr' ORDER BY id ASC")
+    c.execute("SELECT id, username, role, telegram_chat_id, active, COALESCE(wallet_balance, 0), permissions FROM users WHERE role != 'owner' ORDER BY id ASC")
     raw_users = c.fetchall()
     conn.close()
 
@@ -6675,7 +6749,7 @@ def delete_user(user_id):
     c = conn.cursor()
     c.execute("SELECT username FROM users WHERE id=?", (user_id,))
     user = c.fetchone()
-    if user and user[0] != "marmmr":
+    if user and user[0] != OWNER_USERNAME:
         c.execute("DELETE FROM users WHERE id=?", (user_id,))
         c.execute("DELETE FROM user_servers WHERE user_id=?", (user_id,))
         conn.commit()
@@ -6835,9 +6909,7 @@ def monitor_server(server_id):
         db_traffic_usage = float(db_traffic_usage or 0.0)
         traffic_limit = float(traffic_limit or 0.0)
         try:
-            ssh = paramiko.SSHClient()
-            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            ssh.connect(ip, username=username, password=password, timeout=10)
+            ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
             nic = detect_iface(ssh)
             command = (
                 "nproc; "
@@ -7001,7 +7073,7 @@ def license_result(license_key, valid=None):
 
 # ==============================================================================
 # Proxy-Aware Dynamic Telegram Poller & Traffic Monitor Thread
-# Supports socks5://CBZBWfWxTa:YZSIy26WQC@sub.rskhi.ir:12012 and live token updates
+# Supports configurable SOCKS5/HTTP proxy (TELEGRAM_PROXY env var) and live token updates
 # ==============================================================================
 ADMIN_REJECT_WAIT = {}  # {chat_id_str: payment_request_id}
 
@@ -7387,11 +7459,11 @@ def telegram_dynamic_poller():
                     try:
                         _handle_tg_update(upd)
                     except Exception as he:
-                        logging.error(f"Error handling Telegram update: {he}")
+                        logging.error("Error handling Telegram update: %s", esxi_manager.redact_secrets(he, [token]))
             else:
                 time.sleep(4)
         except Exception as e:
-            logging.error(f"Telegram poller loop error: {e}")
+            logging.error("Telegram poller loop error: %s", esxi_manager.redact_secrets(e))
             time.sleep(5)
 
 
@@ -7617,7 +7689,7 @@ def daily_lifecycle_and_backup_worker():
                 # Expired -> Auto-Suspend vNIC on ESXi & notify User + Management!
                 if exp_at < today_str and not is_susp:
                     if host_id and vmid and esxi_ip:
-                        esxi_manager.set_vnic_connection(esxi_ip, esxi_port, esxi_u, esxi_p, vmid, connected=False)
+                        get_hypervisor_adapter(host=esxi_ip, port=esxi_port, username=esxi_u, password=esxi_p).set_vnic_connection(vmid, connected=False)
                     c.execute("UPDATE servers SET is_suspended=1 WHERE id=?", (sid,))
                     now_iso = datetime.datetime.utcnow().isoformat()
                     user_msg = (

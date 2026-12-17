@@ -1,0 +1,46 @@
+# Environment & secrets (NEVER commit real values)
+.env
+.env.*
+!.env.example
+.flask_secret
+config.json
+
+# SSH host keys & certificates
+known_hosts
+*.pem
+*.key
+
+# Databases & logs
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+app.log
+
+# User uploads & runtime backups
+static/uploads/receipts/*
+!static/uploads/receipts/.gitkeep
+backups/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

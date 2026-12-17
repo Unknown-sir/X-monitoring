@@ -1,7 +1,9 @@
 import logging
 import math
+import os
 import re
 import shlex
+import socket
 import struct
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -9,23 +11,108 @@ import paramiko
 
 logger = logging.getLogger(__name__)
 
+_SECRET_URL_RE = re.compile(r"(socks5h?|https?)://([^:@\s]+):([^@\s]+)@", re.IGNORECASE)
+_TG_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}")
 
-def get_ssh_client(host: str, port: int, user: str, password: str, timeout: int = 15) -> paramiko.SSHClient:
+
+def redact_secrets(message: Any, extra_secrets: Optional[List[str]] = None) -> str:
+    """Masks passwords, proxy credentials, and bot tokens before writing to logs."""
+    text = str(message)
+    text = _SECRET_URL_RE.sub(r"\1://***:***@", text)
+    text = _TG_BOT_TOKEN_RE.sub("bot***REDACTED***", text)
+    if extra_secrets:
+        for sec in extra_secrets:
+            if sec and len(sec) >= 3:
+                text = text.replace(sec, "***REDACTED***")
+    return text
+
+
+def get_known_hosts_path(override: Optional[str] = None) -> str:
+    """Returns configured known_hosts path from argument or SSH_KNOWN_HOSTS_PATH env var."""
+    raw = (override or os.getenv("SSH_KNOWN_HOSTS_PATH", "")).strip()
+    if raw:
+        return os.path.expanduser(raw)
+    return os.path.expanduser("~/.ssh/known_hosts")
+
+
+def get_ssh_client(
+    host: str,
+    port: int = 22,
+    user: str = "root",
+    password: str = "",
+    timeout: Optional[int] = None,
+    known_hosts_path: Optional[str] = None,
+) -> paramiko.SSHClient:
+    """
+    Creates a hardened Paramiko SSHClient using RejectPolicy and verified known_hosts.
+    Never logs passwords or accepts unknown host keys blindly.
+    """
+    eff_timeout = int(timeout if timeout is not None else os.getenv("SSH_CONNECT_TIMEOUT", "15"))
+    kh_path = get_known_hosts_path(known_hosts_path)
+
     ssh = paramiko.SSHClient()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(host, port=port, username=user, password=password, timeout=timeout)
-    return ssh
+    ssh.load_system_host_keys()
+    if kh_path and os.path.isfile(kh_path):
+        try:
+            ssh.load_host_keys(kh_path)
+        except (OSError, paramiko.SSHException) as exc:
+            logger.warning("Failed to load SSH known_hosts file %s: %s", kh_path, redact_secrets(exc))
+    else:
+        logger.warning(
+            "SSH known_hosts file not found at %s; unknown hosts will be rejected (RejectPolicy).",
+            kh_path,
+        )
+
+    ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
+    try:
+        ssh.connect(
+            host,
+            port=int(port or 22),
+            username=user,
+            password=password,
+            timeout=eff_timeout,
+            banner_timeout=eff_timeout,
+            auth_timeout=eff_timeout,
+            look_for_keys=False,
+            allow_agent=False,
+        )
+        return ssh
+    except paramiko.BadHostKeyException as exc:
+        logger.error("SSH host key mismatch for %s:%s (%s)", host, port, redact_secrets(exc, [password]))
+        ssh.close()
+        raise
+    except paramiko.AuthenticationException:
+        logger.warning("SSH authentication failed for %s@%s:%s", user, host, port)
+        ssh.close()
+        raise
+    except (paramiko.SSHException, socket.timeout, OSError) as exc:
+        logger.error("SSH connection error to %s:%s: %s", host, port, redact_secrets(exc, [password]))
+        ssh.close()
+        raise
+
+
+create_ssh_client = get_ssh_client
 
 
 def test_esxi_connection(host: str, port: int, user: str, password: str) -> Tuple[bool, str]:
+    ssh = None
     try:
         ssh = get_ssh_client(host, port, user, password, timeout=10)
-        _, stdout, _ = ssh.exec_command("vmware -v")
-        version = stdout.read().decode().strip()
-        ssh.close()
+        _, stdout, _ = ssh.exec_command("vmware -v", timeout=10)
+        version = stdout.read().decode("utf-8", errors="ignore").strip()
         return True, version or "Connected successfully"
-    except Exception as e:
-        return False, str(e)
+    except paramiko.BadHostKeyException:
+        return False, "کلید میزبان (Host Key) در known_hosts مطابقت ندارد."
+    except paramiko.AuthenticationException:
+        return False, "احراز هویت SSH ناموفق بود (نام کاربری یا رمز عبور اشتباه است)."
+    except (paramiko.SSHException, socket.timeout, OSError) as exc:
+        return False, redact_secrets(exc, [password])
+    finally:
+        if ssh is not None:
+            try:
+                ssh.close()
+            except OSError:
+                pass
 
 
 def get_datastores(host: str, port: int, user: str, password: str) -> List[str]:
@@ -377,9 +464,7 @@ def apply_netplan_to_vm(
 ) -> Tuple[bool, str]:
     """Applies Netplan YAML directly on the target Ubuntu VM via SSH and locks cloud-init network config."""
     try:
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh.connect(vm_ip, port=ssh_port, username=ssh_user, password=ssh_password, timeout=timeout)
+        ssh = get_ssh_client(vm_ip, port=ssh_port, user=ssh_user, password=ssh_password, timeout=timeout)
 
         # Auto-detect active NIC on VM so ens160/ens192/eth0 always matches
         _, nic_out, _ = ssh.exec_command("ip -o -4 route show to default | awk '{print $5}' | head -n 1")
@@ -786,9 +871,7 @@ def expand_linux_partition_via_ssh(
     last_err = ""
     for _ in range(retries):
         try:
-            ssh = paramiko.SSHClient()
-            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            ssh.connect(vm_ip, port=ssh_port, username=ssh_user or "root", password=ssh_password or "", timeout=10)
+            ssh = get_ssh_client(vm_ip, port=ssh_port, user=ssh_user or "root", password=ssh_password or "", timeout=10)
             quoted_pw = shlex.quote(ssh_password or "")
             quoted_script = shlex.quote(remote_script)
             cmd = f"echo {quoted_pw} | sudo -S bash -c {quoted_script}"
@@ -797,8 +880,9 @@ def expand_linux_partition_via_ssh(
             err = stderr.read().decode(errors="ignore").strip()
             ssh.close()
             return True, "پارتیشن سیستم‌عامل به صورت خودکار گسترش یافت." if not err else f"پارتیشن گسترش یافت ({err[:80]})"
-        except Exception as e:
-            last_err = str(e)
+        except (paramiko.SSHException, socket.timeout, OSError) as e:
+            last_err = redact_secrets(e, [ssh_password or ""])
+            logger.warning("SSH partition expand attempt failed on %s: %s", vm_ip, last_err)
             time.sleep(delay_sec)
     return False, f"اتصال SSH پس از ارتقا برقرار نشد: {last_err}"
 
@@ -1004,9 +1088,7 @@ def change_linux_root_password_via_ssh(
     if not new_password or len(new_password) < 6 or "\n" in new_password or "\r" in new_password:
         return False, "رمز عبور جدید باید حداقل ۶ کاراکتر و بدون خط جدید باشد."
     try:
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh.connect(vm_ip, port=ssh_port, username=ssh_user or "root", password=current_password or "", timeout=timeout)
+        ssh = get_ssh_client(vm_ip, port=ssh_port, user=ssh_user or "root", password=current_password or "", timeout=timeout)
         try:
             q_root_pair = shlex.quote(f"root:{new_password}")
             if (ssh_user or "root") == "root":
@@ -1025,5 +1107,7 @@ def change_linux_root_password_via_ssh(
             ssh.close()
     except paramiko.AuthenticationException:
         return False, "رمز فعلی برای اتصال به سرور اشتباه است. اگر قبلاً رمز را دستی تغییر داده‌اید، رمز فعلی را در کادر مربوطه وارد کنید."
-    except Exception as ex:
-        return False, f"اتصال به سرور ({vm_ip}) برقرار نشد: {ex}"
+    except (paramiko.SSHException, socket.timeout, OSError) as ex:
+        safe_err = redact_secrets(ex, [current_password or "", new_password])
+        logger.error("Failed to change root password on %s: %s", vm_ip, safe_err)
+        return False, f"اتصال به سرور ({vm_ip}) برقرار نشد: {safe_err}"

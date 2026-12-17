@@ -1,5 +1,7 @@
+import logging
 import os
 import re
+import socket
 import time
 import threading
 from datetime import datetime
@@ -8,6 +10,9 @@ from sqlalchemy import select, update, insert
 from db import SessionLocal, engine
 from models import Base, Server, EsxiHost, TrafficSample, Event
 import esxi_manager
+from hypervisor_adapter import get_hypervisor_adapter
+
+logger = logging.getLogger(__name__)
 
 Base.metadata.create_all(bind=engine)
 MONITOR_INTERVAL = float(os.getenv("MONITOR_INTERVAL", "10.0"))
@@ -51,10 +56,9 @@ def monitor_one(server_id: int):
             time.sleep(3)
             continue
 
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh = None
         try:
-            ssh.connect(s.ip, username=s.username, password=s.password, timeout=10)
+            ssh = esxi_manager.get_ssh_client(s.ip, port=22, user=s.username, password=s.password, timeout=10)
             if ssh.get_transport():
                 ssh.get_transport().set_keepalive(SSH_KEEPALIVE)
             nic = detect_iface(ssh)
@@ -90,9 +94,8 @@ def monitor_one(server_id: int):
                     if s.esxi_host_id and s.vmid and not s.is_suspended:
                         host = db.execute(select(EsxiHost).where(EsxiHost.id == s.esxi_host_id)).scalar_one_or_none()
                         if host:
-                            esxi_manager.set_vnic_connection(
-                                host.ip, host.port, host.username, host.password, s.vmid, connected=False
-                            )
+                            hv = get_hypervisor_adapter(host=host.ip, port=host.port, username=host.username, password=host.password)
+                            hv.set_vnic_connection(s.vmid, connected=False)
                             db.execute(update(Server).where(Server.id == server_id).values(is_suspended=True))
                             db.execute(
                                 insert(Event).values(
@@ -122,9 +125,8 @@ def monitor_one(server_id: int):
                 elif s.is_suspended and s.traffic_limit and usage <= s.traffic_limit and s.esxi_host_id and s.vmid:
                     host = db.execute(select(EsxiHost).where(EsxiHost.id == s.esxi_host_id)).scalar_one_or_none()
                     if host:
-                        esxi_manager.set_vnic_connection(
-                            host.ip, host.port, host.username, host.password, s.vmid, connected=True
-                        )
+                        hv = get_hypervisor_adapter(host=host.ip, port=host.port, username=host.username, password=host.password)
+                        hv.set_vnic_connection(s.vmid, connected=True)
                         db.execute(update(Server).where(Server.id == server_id).values(is_suspended=False))
                         db.execute(
                             insert(Event).values(
@@ -137,13 +139,26 @@ def monitor_one(server_id: int):
                         db.commit()
 
                 time.sleep(MONITOR_INTERVAL)
-        except Exception:
+        except paramiko.AuthenticationException:
+            logger.warning("Worker SSH auth failed for server_id=%s (%s)", server_id, s.ip)
+            time.sleep(5)
+        except (paramiko.SSHException, socket.timeout, OSError) as exc:
+            logger.warning(
+                "Worker SSH error for server_id=%s (%s): %s",
+                server_id,
+                s.ip,
+                esxi_manager.redact_secrets(exc, [s.password or ""]),
+            )
+            time.sleep(5)
+        except Exception as exc:
+            logger.exception("Unexpected worker error for server_id=%s: %s", server_id, esxi_manager.redact_secrets(exc))
             time.sleep(3)
         finally:
-            try:
-                ssh.close()
-            except Exception:
-                pass
+            if ssh is not None:
+                try:
+                    ssh.close()
+                except OSError:
+                    pass
             db.close()
 
 
