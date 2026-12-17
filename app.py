@@ -1841,8 +1841,11 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
         return f"آی‌پی اصلی سرور {srv_name} در پنل به {new_ip} تغییر یافت، اما اعمال خودکار روی سیستم‌عامل با خطا مواجه شد ({np_err})."
     else:
         c.execute("UPDATE ip_pool SET is_allocated=1, server_id=? WHERE id=?", (server_id, pool_id))
+        norm_new_prefix = esxi_manager._normalize_prefix(new_mask or old_mask or "25")
+        new_extra_cidr = f"{new_ip.strip()}/{norm_new_prefix}"
         current_extras = [x.strip() for x in re.split(r"[,\n]", old_extras) if x.strip()]
-        current_extras.append(f"{new_ip}/{new_mask}")
+        if new_extra_cidr not in current_extras:
+            current_extras.append(new_extra_cidr)
         updated_extras = ", ".join(current_extras)
         c.execute("UPDATE servers SET extra_ips=? WHERE id=?", (updated_extras, server_id))
         netplan_yaml = esxi_manager.generate_netplan_yaml(
@@ -1853,7 +1856,13 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
             ipv6=old_v6,
             ipv6_gateway=old_v6gw,
         )
-        ok_np, np_err = esxi_manager.apply_netplan_to_vm(old_ip, ssh_u, ssh_p, netplan_yaml)
+        ok_np, np_err = esxi_manager.apply_netplan_to_vm(
+            old_ip,
+            ssh_u,
+            ssh_p,
+            netplan_yaml,
+            extra_cidrs_to_verify=[new_extra_cidr],
+        )
         invalidate_servers_cache()
         if ok_np:
             return f"آی‌پی اضافه {new_ip} به سرور {srv_name} متصل و در Netplan فعال شد."

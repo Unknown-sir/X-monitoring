@@ -35,6 +35,49 @@ def get_known_hosts_path(override: Optional[str] = None) -> str:
     return os.path.expanduser("~/.ssh/known_hosts")
 
 
+def ensure_host_key_known(host: str, port: int = 22, known_hosts_path: Optional[str] = None, timeout: int = 8) -> bool:
+    """
+    Trust-On-First-Use (TOFU) helper strictly for newly provisioned panel VMs:
+    If `host` has NO entry in known_hosts yet, fetches its public host key and saves it.
+    If an entry ALREADY exists, does nothing so RejectPolicy still catches MITM key changes.
+    """
+    kh_path = get_known_hosts_path(known_hosts_path)
+    host_entry = f"[{host}]:{port}" if int(port or 22) != 22 else host
+    existing = paramiko.HostKeys()
+    if os.path.isfile(kh_path):
+        try:
+            existing.load(kh_path)
+        except (OSError, paramiko.SSHException):
+            pass
+    if existing.lookup(host_entry) or existing.lookup(host):
+        return True
+
+    transport = None
+    try:
+        sock = socket.create_connection((host, int(port or 22)), timeout=timeout)
+        transport = paramiko.Transport(sock)
+        transport.start_client(timeout=timeout)
+        key = transport.get_remote_server_key()
+        if not key:
+            return False
+        parent = os.path.dirname(kh_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        existing.add(host_entry, key.get_name(), key)
+        existing.save(kh_path)
+        logger.info("Registered first-seen SSH host key for %s in %s", host_entry, kh_path)
+        return True
+    except (paramiko.SSHException, socket.timeout, OSError) as exc:
+        logger.warning("Could not fetch first-seen SSH host key for %s: %s", host_entry, redact_secrets(exc))
+        return False
+    finally:
+        if transport is not None:
+            try:
+                transport.close()
+            except OSError:
+                pass
+
+
 def get_ssh_client(
     host: str,
     port: int = 22,
@@ -42,13 +85,19 @@ def get_ssh_client(
     password: str = "",
     timeout: Optional[int] = None,
     known_hosts_path: Optional[str] = None,
+    auto_register_first_seen: bool = False,
 ) -> paramiko.SSHClient:
     """
     Creates a hardened Paramiko SSHClient using RejectPolicy and verified known_hosts.
     Never logs passwords or accepts unknown host keys blindly.
+    When `auto_register_first_seen=True` (for dynamically provisioned panel VMs),
+    registers the host key only if no prior key exists; mismatched keys are always rejected.
     """
     eff_timeout = int(timeout if timeout is not None else os.getenv("SSH_CONNECT_TIMEOUT", "15"))
     kh_path = get_known_hosts_path(known_hosts_path)
+
+    if auto_register_first_seen:
+        ensure_host_key_known(host, port=int(port or 22), known_hosts_path=kh_path, timeout=min(8, eff_timeout))
 
     ssh = paramiko.SSHClient()
     ssh.load_system_host_keys()
@@ -454,6 +503,56 @@ def generate_netplan_yaml(
     return "\n".join(yaml_lines)
 
 
+def _exec_wait(ssh: paramiko.SSHClient, cmd: str, timeout: int = 30) -> Tuple[int, str, str]:
+    """Executes an SSH command synchronously and returns (exit_code, stdout, stderr)."""
+    _, stdout, stderr = ssh.exec_command(cmd, timeout=timeout)
+    exit_code = stdout.channel.recv_exit_status()
+    out = stdout.read().decode("utf-8", errors="ignore").strip()
+    err = stderr.read().decode("utf-8", errors="ignore").strip()
+    return exit_code, out, err
+
+
+def ensure_vm_powered_on(ssh: paramiko.SSHClient, vmid: int, max_attempts: int = 3) -> Tuple[bool, str]:
+    """
+    Synchronously powers on an ESXi VM, auto-answers any pending VMware question
+    (e.g. 'I Copied It' / msg.uuid.altered), and verifies power.getstate == 'Powered on'.
+    """
+    last_msg = ""
+    for attempt in range(1, max_attempts + 1):
+        rc, out, err = _exec_wait(ssh, f"vim-cmd vmsvc/power.on {int(vmid)}", timeout=30)
+        last_msg = err or out
+
+        # Auto-answer any pending VM question (e.g. UUID copied/moved prompt)
+        _, msg_out, _ = _exec_wait(ssh, f"vim-cmd vmsvc/message {int(vmid)}", timeout=15)
+        if msg_out and "No message" not in msg_out:
+            m_id = re.search(r"Virtual machine message\s+(\d+):", msg_out)
+            if m_id:
+                _exec_wait(ssh, f"vim-cmd vmsvc/message {int(vmid)} {m_id.group(1)} 2", timeout=15)
+                time.sleep(1)
+
+        _, state_out, _ = _exec_wait(ssh, f"vim-cmd vmsvc/power.getstate {int(vmid)}", timeout=15)
+        if "Powered on" in state_out:
+            return True, f"VM {vmid} powered on (attempt {attempt})"
+
+        logger.warning(
+            "VM %s not powered on yet after attempt %d/%d (rc=%s, state=%s, msg=%s)",
+            vmid,
+            attempt,
+            max_attempts,
+            rc,
+            state_out.replace("\n", " "),
+            last_msg,
+        )
+        time.sleep(2)
+
+    return False, f"VM {vmid} did not reach Powered on state: {last_msg or 'unknown ESXi state'}"
+
+
+def _extract_ipv4_cidrs_from_netplan(netplan_content: str) -> List[str]:
+    """Extracts all IPv4 CIDR entries (e.g. '1.2.3.4/25') from generated Netplan YAML."""
+    return re.findall(r"-\s*(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})\b", netplan_content or "")
+
+
 def apply_netplan_to_vm(
     vm_ip: str,
     ssh_user: str,
@@ -461,15 +560,41 @@ def apply_netplan_to_vm(
     netplan_content: str,
     ssh_port: int = 22,
     timeout: int = 20,
+    extra_cidrs_to_verify: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
-    """Applies Netplan YAML directly on the target Ubuntu VM via SSH and locks cloud-init network config."""
+    """
+    Applies Netplan YAML directly on the target Linux VM via SSH, locks cloud-init network config,
+    falls back to `ip addr replace` if Netplan is absent/fails, and verifies every expected IPv4
+    address is actually bound on the active NIC.
+    """
+    ssh = None
     try:
-        ssh = get_ssh_client(vm_ip, port=ssh_port, user=ssh_user, password=ssh_password, timeout=timeout)
+        ssh = get_ssh_client(
+            vm_ip,
+            port=ssh_port,
+            user=ssh_user or "root",
+            password=ssh_password or "",
+            timeout=timeout,
+            auto_register_first_seen=True,
+        )
 
         # Auto-detect active NIC on VM so ens160/ens192/eth0 always matches
-        _, nic_out, _ = ssh.exec_command("ip -o -4 route show to default | awk '{print $5}' | head -n 1")
-        detected_nic = nic_out.read().decode().strip()
-        if detected_nic and detected_nic != "ens160" and "        ens160:" in netplan_content:
+        _, detected_nic, _ = _exec_wait(
+            ssh,
+            "ip -o -4 route show to default | awk '{print $5}' | head -n 1",
+            timeout=10,
+        )
+        if not detected_nic:
+            _, detected_nic, _ = _exec_wait(
+                ssh,
+                "ip -o link show up | awk -F': ' '$2 != \"lo\" {print $2; exit}'",
+                timeout=10,
+            )
+        detected_nic = (detected_nic or "ens160").strip()
+        if not re.match(r"^[a-zA-Z0-9_.:-]+$", detected_nic):
+            detected_nic = "ens160"
+
+        if detected_nic != "ens160" and "        ens160:" in netplan_content:
             netplan_content = netplan_content.replace("        ens160:", f"        {detected_nic}:", 1)
 
         sftp = ssh.open_sftp()
@@ -479,6 +604,12 @@ def apply_netplan_to_vm(
             f.write("network: {config: disabled}\n")
         sftp.close()
 
+        expected_cidrs = list(extra_cidrs_to_verify or _extract_ipv4_cidrs_from_netplan(netplan_content))
+        safe_cidrs = [c for c in expected_cidrs if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}$", c)]
+        ip_bind_cmds = " && ".join(
+            f"ip addr replace {shlex.quote(cidr)} dev {shlex.quote(detected_nic)}" for cidr in safe_cidrs
+        )
+
         inner_sh = (
             "mkdir -p /etc/cloud/cloud.cfg.d /etc/netplan/backup && "
             "for f in /etc/netplan/*.yaml; do "
@@ -487,24 +618,50 @@ def apply_netplan_to_vm(
             "mv /tmp/99-disable-network-config.cfg /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg && "
             "mv /tmp/50-cloud-init.yaml /etc/netplan/50-cloud-init.yaml && "
             "chmod 600 /etc/netplan/50-cloud-init.yaml && "
-            "netplan apply"
+            "if command -v netplan >/dev/null 2>&1; then netplan apply; else true; fi"
         )
-        if ssh_user.strip() == "root":
+        if ip_bind_cmds:
+            inner_sh += f" && ({ip_bind_cmds} || true)"
+
+        if (ssh_user or "root").strip() == "root":
             cmd = inner_sh
         else:
-            quoted_pw = shlex.quote(ssh_password)
+            quoted_pw = shlex.quote(ssh_password or "")
             quoted_sh = shlex.quote(inner_sh)
             cmd = f"echo {quoted_pw} | sudo -S -p '' bash -c {quoted_sh}"
-        _, stdout, stderr = ssh.exec_command(cmd, timeout=30)
-        exit_code = stdout.channel.recv_exit_status()
-        stdout.read()
-        err = stderr.read().decode("utf-8", errors="ignore").strip()
-        ssh.close()
-        if exit_code != 0 or "error" in err.lower():
+
+        exit_code, _, err = _exec_wait(ssh, cmd, timeout=30)
+
+        # Verify every expected IPv4 is actually present on the interface
+        _, addr_out, _ = _exec_wait(ssh, f"ip -4 addr show dev {shlex.quote(detected_nic)}", timeout=10)
+        missing_ips = [cidr.split("/")[0] for cidr in safe_cidrs if cidr.split("/")[0] not in addr_out]
+        if missing_ips and ip_bind_cmds:
+            retry_cmd = ip_bind_cmds if (ssh_user or "root").strip() == "root" else (
+                f"echo {shlex.quote(ssh_password or '')} | sudo -S -p '' bash -c {shlex.quote(ip_bind_cmds)}"
+            )
+            _exec_wait(ssh, retry_cmd, timeout=15)
+            _, addr_out, _ = _exec_wait(ssh, f"ip -4 addr show dev {shlex.quote(detected_nic)}", timeout=10)
+            missing_ips = [cidr.split("/")[0] for cidr in safe_cidrs if cidr.split("/")[0] not in addr_out]
+
+        if missing_ips:
+            return False, f"آی‌پی‌های زیر روی کارت شبکه {detected_nic} اعمال نشدند: {', '.join(missing_ips)} ({err[:120]})"
+        if exit_code != 0 and not safe_cidrs:
             return False, err or f"netplan apply exited with code {exit_code}"
-        return True, "Netplan applied successfully"
-    except Exception as e:
-        return False, str(e)
+        return True, f"تنظیمات شبکه و آی‌پی‌ها با موفقیت روی {detected_nic} اعمال و تایید شد."
+    except paramiko.AuthenticationException:
+        return False, "رمز عبور SSH سرور اشتباه است (اگر رمز سرور را عوض کرده‌اید، از پنل هماهنگ کنید)."
+    except paramiko.BadHostKeyException:
+        return False, "کلید میزبان (Host Key) سرور با known_hosts مطابقت ندارد."
+    except (paramiko.SSHException, socket.timeout, OSError) as e:
+        safe_err = redact_secrets(e, [ssh_password or ""])
+        logger.error("apply_netplan_to_vm SSH error on %s: %s", vm_ip, safe_err)
+        return False, safe_err
+    finally:
+        if ssh is not None:
+            try:
+                ssh.close()
+            except OSError:
+                pass
 
 
 # ==============================================================================
@@ -611,24 +768,26 @@ ethernet0.connected = "TRUE"
 powerType.powerOff = "soft"
 powerType.reset = "soft"
 powerType.suspend = "soft"
+uuid.action = "create"
 """
         with sftp.file(vmx_path, "w") as f:
             f.write(vmx_content)
         sftp.close()
 
-        ssh.exec_command(f"chmod 755 '{vm_dir}' && chmod 644 '{vmx_path}'")
+        _exec_wait(ssh, f"chmod 755 '{vm_dir}' && chmod 644 '{vmx_path}'", timeout=15)
         reg_cmd = f"vim-cmd solo/registervm '{vmx_path}'"
-        _, stdout, stderr = ssh.exec_command(reg_cmd)
-        reg_out = stdout.read().decode().strip()
-        reg_err = stderr.read().decode().strip()
+        _, reg_out, reg_err = _exec_wait(ssh, reg_cmd, timeout=30)
 
         vmid = int(reg_out) if reg_out.isdigit() else get_vm_id_by_name(ssh, clean_vm_name)
         if not vmid:
             ssh.close()
             return False, None, f"Failed to register VM: {reg_err or reg_out}"
 
-        ssh.exec_command(f"vim-cmd vmsvc/power.on {vmid}")
+        ok_on, on_msg = ensure_vm_powered_on(ssh, vmid, max_attempts=3)
         ssh.close()
+        if not ok_on:
+            logger.error("VM %s (VMID %s) registered but failed to power on: %s", clean_vm_name, vmid, on_msg)
+            return True, vmid, f"VM {clean_vm_name} created (VMID {vmid}) but power-on warning: {on_msg}"
         return True, vmid, f"VM {clean_vm_name} created and powered on with VMID {vmid}"
     except Exception as e:
         return False, None, str(e)
@@ -678,9 +837,11 @@ def rebuild_vm_on_esxi(
                 f.write(seed_iso_bytes)
             sftp.close()
 
-        ssh.exec_command(f"vim-cmd vmsvc/power.on {vmid}")
+        ok_on, on_msg = ensure_vm_powered_on(ssh, vmid, max_attempts=3)
         ssh.close()
-        return True, f"VM {clean_vm_name} successfully rebuilt from template"
+        if not ok_on:
+            return True, f"VM {clean_vm_name} rebuilt, power-on warning: {on_msg}"
+        return True, f"VM {clean_vm_name} successfully rebuilt and powered on"
     except Exception as e:
         return False, str(e)
 
@@ -830,11 +991,11 @@ def upgrade_vm_resources_on_esxi(
         sftp.close()
 
         if expand_disk and new_disk_gb > 0:
-            ssh.exec_command(f"vmkfstools -X {int(new_disk_gb)}G '{vmdk_path}'")
+            _exec_wait(ssh, f"vmkfstools -X {int(new_disk_gb)}G '{vmdk_path}'", timeout=60)
 
-        ssh.exec_command(f"vim-cmd vmsvc/reload {int(vmid)}")
+        _exec_wait(ssh, f"vim-cmd vmsvc/reload {int(vmid)}", timeout=20)
         time.sleep(1)
-        ssh.exec_command(f"vim-cmd vmsvc/power.on {int(vmid)}")
+        ensure_vm_powered_on(ssh, int(vmid), max_attempts=3)
         ssh.close()
         return True, f"منابع ماشین مجازی #{vmid} به {new_cpus} Core / {int(new_ram_mb/1024)}GB RAM / {new_disk_gb}GB SSD ارتقا یافت."
     except Exception as e:

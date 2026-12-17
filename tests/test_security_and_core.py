@@ -298,5 +298,74 @@ class TestHypervisorAdapter(unittest.TestCase):
             self.hv.get_hypervisor_adapter(provider="unknown_hv")
 
 
+
+class TestVmPowerOnAndExtraIp(unittest.TestCase):
+    """Verify newly created VMs are synchronously powered on and extra IPs are bound & verified."""
+
+    def setUp(self):
+        _ensure_paramiko_stub()
+        import esxi_manager
+
+        self.esxi_manager = importlib.reload(esxi_manager)
+
+    def test_ensure_vm_powered_on_answers_vmware_question_and_verifies_state(self):
+        calls = []
+
+        def fake_exec_wait(ssh, cmd, timeout=30):
+            calls.append(cmd)
+            if "power.on" in cmd:
+                return 0, "Powering on VM", ""
+            if "vmsvc/message 77" == cmd.replace("vim-cmd ", ""):
+                return 0, "Virtual machine message 101: msg.uuid.altered", ""
+            if "vmsvc/message 77 101 2" in cmd:
+                return 0, "Answered", ""
+            if "power.getstate" in cmd:
+                return 0, "Retrieved runtime info\nPowered on", ""
+            return 0, "", ""
+
+        with mock.patch.object(self.esxi_manager, "_exec_wait", side_effect=fake_exec_wait):
+            ok, msg = self.esxi_manager.ensure_vm_powered_on(mock.MagicMock(), 77, max_attempts=2)
+
+        self.assertTrue(ok)
+        self.assertIn("powered on", msg.lower())
+        self.assertTrue(any("vmsvc/message 77 101 2" in c for c in calls))
+        self.assertTrue(any("power.getstate 77" in c for c in calls))
+
+    def test_apply_netplan_to_vm_binds_and_verifies_extra_ip(self):
+        netplan = self.esxi_manager.generate_netplan_yaml(
+            primary_ipv4="198.51.100.10",
+            gateway_ipv4="198.51.100.1",
+            netmask_or_prefix="25",
+            extra_ips=["198.51.100.20/255.255.255.128"],
+        )
+        self.assertIn("- 198.51.100.20/25", netplan)
+
+        mock_ssh = mock.MagicMock()
+        mock_sftp = mock.MagicMock()
+        mock_ssh.open_sftp.return_value = mock_sftp
+        executed_cmds = []
+
+        def fake_exec_wait(ssh, cmd, timeout=30):
+            executed_cmds.append(cmd)
+            if "route show to default" in cmd:
+                return 0, "ens192", ""
+            if "ip -4 addr show" in cmd:
+                return 0, "inet 198.51.100.10/25\ninet 198.51.100.20/25", ""
+            return 0, "", ""
+
+        with mock.patch.object(self.esxi_manager, "get_ssh_client", return_value=mock_ssh):
+            with mock.patch.object(self.esxi_manager, "_exec_wait", side_effect=fake_exec_wait):
+                ok, msg = self.esxi_manager.apply_netplan_to_vm(
+                    "198.51.100.10",
+                    "root",
+                    "pw",
+                    netplan,
+                    extra_cidrs_to_verify=["198.51.100.20/25"],
+                )
+
+        self.assertTrue(ok, msg)
+        self.assertTrue(any("ip addr replace 198.51.100.20/25 dev ens192" in c for c in executed_cmds))
+
+
 if __name__ == "__main__":
     unittest.main()
