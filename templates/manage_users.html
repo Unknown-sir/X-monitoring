@@ -25,6 +25,58 @@
     </div>
 </div>
 
+{% if pending_pw_resets %}
+<div class="card border border-warning border-opacity-50 p-4 mb-4 anim-fade-up">
+    <h5 class="fw-bold text-warning mb-3 d-flex align-items-center gap-2">
+        <i class="fas fa-key"></i>
+        <span>درخواست‌های فراموشی رمز عبور در انتظار تایید ({{ pending_pw_resets|length }})</span>
+    </h5>
+    <div class="table-responsive">
+        <table class="table table-dark table-sm align-middle mb-0">
+            <thead class="small text-muted">
+                <tr>
+                    <th>کد پیگیری</th>
+                    <th>نام کاربری</th>
+                    <th>اطلاعات احراز هویت کاربر</th>
+                    <th>IP</th>
+                    <th>زمان ثبت</th>
+                    <th class="text-end">اقدام</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for pr in pending_pw_resets %}
+                <tr>
+                    <td class="font-mono text-warning fw-bold">{{ pr[4] }}</td>
+                    <td class="font-mono fw-bold">{{ pr[1] }}</td>
+                    <td class="small">{{ pr[2] }}</td>
+                    <td class="small font-mono text-muted">{{ pr[3] }}</td>
+                    <td class="small text-muted" style="direction:ltr;">{{ pr[5] }}</td>
+                    <td class="text-end">
+                        <div class="d-inline-flex gap-2">
+                            <form method="POST" action="{{ url_for('manage_users') }}" class="d-inline">
+                                <input type="hidden" name="pwreset_req_id" value="{{ pr[0] }}">
+                                <input type="hidden" name="pwreset_action" value="approve">
+                                <button type="submit" class="btn btn-sm btn-success rounded-pill px-3" onclick="return confirm('تغییر رمز عبور کاربر {{ pr[1] }} تایید و فعال شود؟')">
+                                    <i class="fas fa-check me-1"></i> تایید و فعال‌سازی
+                                </button>
+                            </form>
+                            <form method="POST" action="{{ url_for('manage_users') }}" class="d-inline">
+                                <input type="hidden" name="pwreset_req_id" value="{{ pr[0] }}">
+                                <input type="hidden" name="pwreset_action" value="reject">
+                                <button type="submit" class="btn btn-sm btn-outline-danger rounded-pill px-3">
+                                    <i class="fas fa-times me-1"></i> رد
+                                </button>
+                            </form>
+                        </div>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
 <div class="row g-4 anim-fade-up">
     {% for user in users %}
     {% set u_id = user[0] %}

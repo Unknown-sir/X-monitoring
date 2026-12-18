@@ -378,6 +378,21 @@ def init_db():
         )"""
     )
     c.execute(
+        """CREATE TABLE IF NOT EXISTS password_reset_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            username TEXT NOT NULL,
+            new_password_hash TEXT NOT NULL,
+            contact_info TEXT,
+            request_ip TEXT,
+            tracking_code TEXT UNIQUE,
+            status TEXT DEFAULT 'pending',
+            decided_by TEXT,
+            decided_at TEXT,
+            created_at TEXT
+        )"""
+    )
+    c.execute(
         """CREATE TABLE IF NOT EXISTS esxi_hosts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT,
@@ -2435,18 +2450,153 @@ def verify_captcha(scope: str, raw_input: str, honeypot_val: str = "") -> tuple[
     return True, "OK"
 
 
+def decide_password_reset_request(req_id: int, action: str, actor_label: str) -> tuple[bool, str]:
+    """Atomic single-use approve/reject for admin-approved password reset requests (Web Panel + Admin Telegram)."""
+    if action not in ("approve", "reject"):
+        return False, "عملیات نامعتبر است."
+    new_status = "approved" if action == "approve" else "rejected"
+    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute(
+        "UPDATE password_reset_requests SET status=?, decided_by=?, decided_at=? WHERE id=? AND status='pending'",
+        (new_status, actor_label, now_str, int(req_id)),
+    )
+    if c.rowcount == 0:
+        conn.close()
+        return False, "این درخواست قبلاً بررسی و بسته شده است."
+
+    c.execute(
+        "SELECT user_id, username, new_password_hash, tracking_code FROM password_reset_requests WHERE id=?",
+        (int(req_id),),
+    )
+    row = c.fetchone()
+    if not row:
+        conn.commit()
+        conn.close()
+        return False, "درخواست یافت نشد."
+
+    target_uid, target_uname, new_pw_hash, tcode = row
+    if action == "approve":
+        c.execute("SELECT role, telegram_chat_id FROM users WHERE id=?", (target_uid,))
+        u_info = c.fetchone()
+        if not u_info or u_info[0] != "user":
+            c.execute("UPDATE password_reset_requests SET status='rejected' WHERE id=?", (int(req_id),))
+            conn.commit()
+            conn.close()
+            return False, "تغییر رمز از این مسیر فقط برای کاربران عادی مجاز است."
+        c.execute("UPDATE users SET password=? WHERE id=?", (new_pw_hash, target_uid))
+        conn.commit()
+        conn.close()
+        if u_info[1] and str(u_info[1]).strip() != "YOUR_CHAT_ID":
+            send_telegram_alert(
+                str(u_info[1]).strip(),
+                f"✅ درخواست بازیابی رمز عبور شما (`{tcode}`) توسط پشتیبانی تایید شد و رمز جدید شما اکنون فعال است.",
+            )
+        logging.info("Password reset request %s (%s) approved by %s", tcode, target_uname, actor_label)
+        return True, f"✅ تغییر رمز عبور کاربر {target_uname} ({tcode}) با موفقیت تایید و فعال شد."
+
+    conn.commit()
+    conn.close()
+    logging.info("Password reset request %s (%s) rejected by %s", tcode, target_uname, actor_label)
+    return True, f"❌ درخواست تغییر رمز کاربر {target_uname} ({tcode}) رد شد."
+
+
 @app.route("/forgot_password", methods=["GET", "POST"])
 def forgot_password():
     error_msg = None
     info_msg = None
+    submitted_tracking = None
+    mode = (request.args.get("mode") or "admin").strip().lower()
+    if mode not in ("admin", "telegram"):
+        mode = "admin"
     step = "request"
     username_val = (request.form.get("username") or "").strip()
+    contact_val = (request.form.get("contact_info") or "").strip()
 
     if request.method == "POST":
-        action = (request.form.get("action") or "request").strip()
+        action = (request.form.get("action") or "admin_request").strip()
         client_ip = get_client_ip() or "unknown"
 
-        if action == "request":
+        if action == "admin_request":
+            mode = "admin"
+            captcha_in = request.form.get("captcha_code", "")
+            hp_val = request.form.get("website_hp", "")
+            new_pw = (request.form.get("new_password") or "").strip()
+            confirm_pw = (request.form.get("confirm_password") or "").strip()
+
+            ok_cap, cap_err = verify_captcha("forgot", captcha_in, hp_val)
+            if not ok_cap:
+                error_msg = cap_err
+            elif not username_val:
+                error_msg = "لطفاً نام کاربری خود را وارد کنید."
+            elif not contact_val or len(contact_val) < 3:
+                error_msg = "لطفاً نام، شماره تماس یا توضیح احراز هویت برای پشتیبانی را وارد کنید."
+            elif len(new_pw) < 6:
+                error_msg = "رمز عبور جدید باید حداقل ۶ کاراکتر باشد."
+            elif new_pw != confirm_pw:
+                error_msg = "رمز عبور جدید و تکرار آن یکسان نیستند."
+            elif not _check_form_rate_limit(f"forgot_adm_ip:{client_ip}", max_hits=5, window_sec=600.0):
+                error_msg = "تعداد درخواست‌های بازیابی رمز بیش از حد مجاز است؛ لطفاً ۱۰ دقیقه دیگر تلاش کنید."
+            elif not _check_form_rate_limit(f"forgot_adm_u:{username_val.lower()}", max_hits=3, window_sec=600.0):
+                error_msg = "برای این نام کاربری اخیراً درخواست ثبت شده است؛ لطفاً منتظر تایید پشتیبانی بمانید."
+            else:
+                tracking_code = f"PR-{secrets.randbelow(90000) + 10000}"
+                conn = get_db_connection()
+                c = conn.cursor()
+                c.execute(
+                    "SELECT id, username, role, active, COALESCE(is_banned, 0) FROM users WHERE username=?",
+                    (username_val,),
+                )
+                u_row = c.fetchone()
+                if u_row and u_row[2] == "user" and int(u_row[3] or 0) == 1 and int(u_row[4] or 0) == 0:
+                    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+                    pw_hash = generate_password_hash(new_pw)
+                    c.execute(
+                        "UPDATE password_reset_requests SET status='rejected', decided_by='superseded' WHERE user_id=? AND status='pending'",
+                        (u_row[0],),
+                    )
+                    c.execute(
+                        "INSERT INTO password_reset_requests "
+                        "(user_id, username, new_password_hash, contact_info, request_ip, tracking_code, status, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                        (u_row[0], u_row[1], pw_hash, contact_val[:160], client_ip, tracking_code, now_str),
+                    )
+                    req_id = c.lastrowid
+                    conn.commit()
+                    cfg = get_system_settings()
+                    admin_chat = (cfg.get("admin_chat_id") or "").strip()
+                    if admin_chat and admin_chat != "YOUR_CHAT_ID":
+                        tg_api_request(
+                            "sendMessage",
+                            data={
+                                "chat_id": admin_chat,
+                                "text": (
+                                    f"🔑 *درخواست فراموشی رمز عبور ({tracking_code})*\n\n"
+                                    f"👤 *نام کاربری:* `{u_row[1]}`\n"
+                                    f"🧾 *اطلاعات احراز هویت:* `{contact_val[:140]}`\n"
+                                    f"🌐 *IP:* `{client_ip}`\n\n"
+                                    "پس از بررسی هویت کاربر، می‌توانید تغییر رمز را همینجا تایید یا رد کنید (یا از بخش مدیریت کاربران پنل اقدام نمایید)."
+                                ),
+                                "parse_mode": "Markdown",
+                                "reply_markup": json.dumps(
+                                    {
+                                        "inline_keyboard": [
+                                            [
+                                                {"text": "✅ تایید تغییر رمز", "callback_data": f"pwreset_approve:{req_id}"},
+                                                {"text": "❌ رد درخواست", "callback_data": f"pwreset_reject:{req_id}"},
+                                            ]
+                                        ]
+                                    }
+                                ),
+                            },
+                        )
+                conn.close()
+                submitted_tracking = tracking_code
+
+        elif action == "request":
+            mode = "telegram"
             captcha_in = request.form.get("captcha_code", "")
             hp_val = request.form.get("website_hp", "")
             ok_cap, cap_err = verify_captcha("forgot", captcha_in, hp_val)
@@ -2494,6 +2644,7 @@ def forgot_password():
                 info_msg = "اگر نام کاربری معتبر بوده و چت‌آیدی تلگرام در حساب شما ثبت شده باشد، کد تایید ۶ رقمی ارسال شد."
 
         elif action == "verify":
+            mode = "telegram"
             step = "verify"
             otp_raw = (request.form.get("otp_code") or "").strip().translate(_FA_AR_DIGIT_TRANS)
             new_pw = (request.form.get("new_password") or "").strip()
@@ -2550,10 +2701,13 @@ def forgot_password():
 
     return render_template(
         "forgot_password.html",
+        mode=mode,
         step=step,
         username_val=username_val,
+        contact_val=contact_val,
         error_msg=error_msg,
         info_msg=info_msg,
+        submitted_tracking=submitted_tracking,
     )
 
 
@@ -6812,6 +6966,17 @@ def manage_users():
         return render_template("admin_expired.html")
     conn = get_db_connection()
     c = conn.cursor()
+    if request.method == "POST" and "pwreset_req_id" in request.form:
+        try:
+            pr_id = int(request.form.get("pwreset_req_id", 0) or 0)
+        except ValueError:
+            pr_id = 0
+        pr_action = request.form.get("pwreset_action", "").strip()
+        if pr_id > 0 and pr_action in ("approve", "reject"):
+            conn.close()
+            decide_password_reset_request(pr_id, pr_action, f"پنل وب ({session.get('username', 'admin')})")
+            return redirect(url_for("manage_users"))
+
     if request.method == "POST" and "edit_user_id" in request.form:
         user_id = int(request.form["edit_user_id"])
         username = request.form.get("username", "").strip()
@@ -6871,6 +7036,11 @@ def manage_users():
 
     c.execute("SELECT id, username, role, telegram_chat_id, active, COALESCE(wallet_balance, 0), permissions FROM users WHERE role != 'owner' ORDER BY id ASC")
     raw_users = c.fetchall()
+    c.execute(
+        "SELECT id, username, contact_info, request_ip, tracking_code, created_at "
+        "FROM password_reset_requests WHERE status='pending' ORDER BY id DESC"
+    )
+    pending_pw_resets = c.fetchall()
     conn.close()
 
     users = []
@@ -6882,6 +7052,7 @@ def manage_users():
     return render_template(
         "manage_users.html",
         users=users,
+        pending_pw_resets=pending_pw_resets,
         panel_modules=PANEL_MODULES,
         role_presets_json=json.dumps(ROLE_DEFAULT_PERMS),
     )
@@ -7269,6 +7440,25 @@ def _handle_tg_update(upd: dict):
         msg = cq.get("message", {})
         chat_id = str(msg.get("chat", {}).get("id", ""))
         message_id = msg.get("message_id")
+
+        if data.startswith("pwreset_approve:") or data.startswith("pwreset_reject:"):
+            if admin_chat and chat_id != admin_chat:
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⛔ فقط مدیر مجاز است.", "show_alert": True})
+                return
+            act_part, req_part = data.split(":", 1)
+            ok_pr, pr_msg = decide_password_reset_request(
+                int(req_part),
+                "approve" if act_part == "pwreset_approve" else "reject",
+                "ربات تلگرام مدیر",
+            )
+            if message_id:
+                tg_api_request(
+                    "editMessageReplyMarkup",
+                    data={"chat_id": chat_id, "message_id": message_id, "reply_markup": json.dumps({"inline_keyboard": []})},
+                )
+            tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": pr_msg[:190], "show_alert": True})
+            send_telegram_alert(chat_id, pr_msg)
+            return
 
         if data.startswith("kyc_ban:") or data.startswith("kyc_unban:") or data.startswith("kyc_verify:"):
             if admin_chat and chat_id != admin_chat:
