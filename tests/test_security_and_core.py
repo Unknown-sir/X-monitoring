@@ -235,13 +235,13 @@ class TestSshHardeningAndRedaction(unittest.TestCase):
 
         try:
             mock_client = mock.MagicMock()
-            with mock.patch.dict(os.environ, {"SSH_KNOWN_HOSTS_PATH": kh_path}):
+            with mock.patch.dict(os.environ, {"SSH_KNOWN_HOSTS_PATH": kh_path, "SSH_STRICT_KNOWN_HOSTS": "1"}):
                 with mock.patch.object(self.esxi_manager.paramiko, "SSHClient", return_value=mock_client):
                     client = self.esxi_manager.get_ssh_client("192.0.2.10", 22, "root", "pw123", timeout=9)
 
             self.assertIs(client, mock_client)
             mock_client.load_system_host_keys.assert_called_once()
-            mock_client.load_host_keys.assert_called_once_with(kh_path)
+            mock_client.load_host_keys.assert_any_call(kh_path)
             policy_arg = mock_client.set_missing_host_key_policy.call_args[0][0]
             self.assertIsInstance(policy_arg, self.esxi_manager.paramiko.RejectPolicy)
             _, kwargs = mock_client.connect.call_args
@@ -263,6 +263,20 @@ class TestSshHardeningAndRedaction(unittest.TestCase):
             ok, msg = self.esxi_manager.test_esxi_connection("192.0.2.10", 22, "root", "SecretPW!")
             self.assertFalse(ok)
             self.assertNotIn("SecretPW!", msg)
+
+    def test_get_ssh_client_tofu_default_and_kbd_interactive_fallback(self):
+        mock_client = mock.MagicMock()
+        mock_client.connect.side_effect = self.esxi_manager.paramiko.AuthenticationException("pwd disabled")
+        with mock.patch.dict(os.environ, {"SSH_STRICT_KNOWN_HOSTS": "0"}):
+            with mock.patch.object(self.esxi_manager, "ensure_host_key_known", return_value=True) as m_tofu:
+                with mock.patch.object(self.esxi_manager.paramiko, "SSHClient", return_value=mock_client):
+                    with mock.patch.object(
+                        self.esxi_manager, "_connect_keyboard_interactive", return_value=mock_client
+                    ) as m_kbd:
+                        client = self.esxi_manager.get_ssh_client("192.0.2.55", 22, "root", "EsxiPass!1", timeout=10)
+        self.assertIs(client, mock_client)
+        m_tofu.assert_called_once()
+        m_kbd.assert_called_once()
 
 
 class TestHypervisorAdapter(unittest.TestCase):

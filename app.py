@@ -6014,6 +6014,24 @@ def test_esxi_host(host_id):
     return jsonify({"success": success, "message": msg})
 
 
+@app.route("/esxi_hosts/reset_host_key/<int:host_id>", methods=["POST"])
+@perm_required("esxi_hosts")
+def reset_esxi_host_key(host_id):
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT ip, port, username, password FROM esxi_hosts WHERE id=?", (host_id,))
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"success": False, "message": "هاست یافت نشد."}), 404
+    ip, port, username, password = row
+    esxi_manager.remove_known_host_key(ip, port=int(port or 22))
+    success, msg = esxi_manager.test_esxi_connection(ip, port, username, password)
+    if success:
+        return jsonify({"success": True, "message": f"کلید SSH بروزرسانی شد و اتصال برقرار شد ({msg})"})
+    return jsonify({"success": False, "message": f"کلید قبلی پاک شد اما اتصال ناموفق بود: {msg}"})
+
+
 @app.route("/esxi_hosts/delete/<int:host_id>")
 @perm_required("esxi_hosts")
 def delete_esxi_host(host_id):

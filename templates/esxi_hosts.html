@@ -112,6 +112,10 @@
                     <i class="fas fa-plug me-1"></i>
                     تست اتصال
                   </button>
+                  <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" onclick="resetHostKey({{ host.id }})" title="در صورت نصب مجدد ESXi یا تغییر Host Key کلیک کنید">
+                    <i class="fas fa-key me-1"></i>
+                    ریست کلید SSH
+                  </button>
                   <button
                     type="button"
                     class="btn btn-sm btn-outline-warning rounded-pill"
@@ -250,6 +254,31 @@ function testConnection(hostId) {
     .catch(err => {
       badge.className = 'badge bg-danger-subtle text-danger';
       badge.textContent = 'خطای ارتباط با پنل';
+    });
+}
+
+function resetHostKey(hostId) {
+  if (!confirm('کلید SSH ذخیره‌شده برای این هاست پاک شده و کلید جدید ثبت و تست می‌شود. ادامه می‌دهید؟')) {
+    return;
+  }
+  const badge = document.getElementById('host_status_' + hostId);
+  badge.className = 'badge bg-warning-subtle text-warning';
+  badge.textContent = 'در حال ریست کلید و تست...';
+
+  fetch('/esxi_hosts/reset_host_key/' + hostId, { method: 'POST' })
+    .then(res => res.json())
+    .then(data => {
+      if (data.success) {
+        badge.className = 'badge bg-success-subtle text-success';
+        badge.textContent = data.message;
+      } else {
+        badge.className = 'badge bg-danger-subtle text-danger';
+        badge.textContent = data.message;
+      }
+    })
+    .catch(() => {
+      badge.className = 'badge bg-danger-subtle text-danger';
+      badge.textContent = 'خطا در ریست کلید SSH';
     });
 }
 </script>

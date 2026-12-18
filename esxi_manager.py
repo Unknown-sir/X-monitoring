@@ -27,6 +27,11 @@ def redact_secrets(message: Any, extra_secrets: Optional[List[str]] = None) -> s
     return text
 
 
+def _local_fallback_known_hosts_path() -> str:
+    """Writable local known_hosts fallback inside the project directory (gitignored)."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "known_hosts")
+
+
 def get_known_hosts_path(override: Optional[str] = None) -> str:
     """Returns configured known_hosts path from argument or SSH_KNOWN_HOSTS_PATH env var."""
     raw = (override or os.getenv("SSH_KNOWN_HOSTS_PATH", "")).strip()
@@ -35,37 +40,128 @@ def get_known_hosts_path(override: Optional[str] = None) -> str:
     return os.path.expanduser("~/.ssh/known_hosts")
 
 
+def _resolve_writable_known_hosts_path(preferred_path: str) -> str:
+    """
+    Uses `preferred_path` if writable (or its parent directory can be created);
+    otherwise falls back to a writable `known_hosts` file in the project directory
+    so non-root Linux services or Windows setups do not fail on `/etc/ironcore/known_hosts`.
+    """
+    candidates = [preferred_path, _local_fallback_known_hosts_path()]
+    for path in candidates:
+        if not path:
+            continue
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            if os.path.exists(path):
+                if os.access(path, os.W_OK):
+                    return path
+            else:
+                with open(path, "a", encoding="utf-8"):
+                    pass
+                return path
+        except OSError:
+            continue
+    return preferred_path
+
+
+def _candidate_known_hosts_files(kh_path: str) -> List[str]:
+    """Collects unique existing known_hosts files (configured, local fallback, user ~/.ssh)."""
+    raw_paths = [
+        kh_path,
+        _local_fallback_known_hosts_path(),
+        os.path.expanduser("~/.ssh/known_hosts"),
+    ]
+    seen = set()
+    result = []
+    for p in raw_paths:
+        if not p:
+            continue
+        norm = os.path.abspath(p)
+        if norm not in seen:
+            seen.add(norm)
+            result.append(p)
+    return result
+
+
+def remove_known_host_key(host: str, port: int = 22, known_hosts_path: Optional[str] = None) -> bool:
+    """Removes pinned host key entries for `host` (e.g. after reinstalling an ESXi server)."""
+    host = str(host or "").strip()
+    port_i = int(port or 22)
+    host_entry = f"[{host}]:{port_i}" if port_i != 22 else host
+    kh_path = get_known_hosts_path(known_hosts_path)
+    removed_any = False
+    host_keys_cls = getattr(paramiko, "HostKeys", None)
+    if host_keys_cls is None:
+        return False
+
+    for path in _candidate_known_hosts_files(kh_path):
+        if not os.path.isfile(path):
+            continue
+        try:
+            hk = host_keys_cls()
+            hk.load(path)
+            changed = False
+            for key_name in (host_entry, host):
+                if hk.lookup(key_name):
+                    # Remove matching raw or hashed entries
+                    for stored_host in list(hk.keys()):
+                        if stored_host == key_name or hk._hostname_matches(stored_host, key_name):
+                            del hk[stored_host]
+                            changed = True
+            if changed:
+                hk.save(path)
+                removed_any = True
+                logger.info("Removed old SSH host key for %s from %s", host_entry, path)
+        except (OSError, paramiko.SSHException) as exc:
+            logger.warning("Could not remove host key for %s from %s: %s", host_entry, path, redact_secrets(exc))
+    return removed_any
+
+
 def ensure_host_key_known(host: str, port: int = 22, known_hosts_path: Optional[str] = None, timeout: int = 8) -> bool:
     """
-    Trust-On-First-Use (TOFU) helper strictly for newly provisioned panel VMs:
-    If `host` has NO entry in known_hosts yet, fetches its public host key and saves it.
-    If an entry ALREADY exists, does nothing so RejectPolicy still catches MITM key changes.
+    Trust-On-First-Use (TOFU) helper:
+    If `host` has NO entry in any known_hosts file yet, fetches its public host key and pins it.
+    If an entry ALREADY exists, does NOTHING so RejectPolicy still catches MITM key changes.
     """
+    host = str(host or "").strip()
+    port_i = int(port or 22)
     kh_path = get_known_hosts_path(known_hosts_path)
-    host_entry = f"[{host}]:{port}" if int(port or 22) != 22 else host
-    existing = paramiko.HostKeys()
-    if os.path.isfile(kh_path):
+    host_entry = f"[{host}]:{port_i}" if port_i != 22 else host
+    host_keys_cls = getattr(paramiko, "HostKeys", None)
+    if host_keys_cls is None:
+        return False
+
+    for path in _candidate_known_hosts_files(kh_path):
+        if os.path.isfile(path):
+            try:
+                existing = host_keys_cls()
+                existing.load(path)
+                if existing.lookup(host_entry) or (port_i == 22 and existing.lookup(host)):
+                    return True
+            except (OSError, paramiko.SSHException):
+                pass
+
+    writable_path = _resolve_writable_known_hosts_path(kh_path)
+    existing = host_keys_cls()
+    if os.path.isfile(writable_path):
         try:
-            existing.load(kh_path)
+            existing.load(writable_path)
         except (OSError, paramiko.SSHException):
             pass
-    if existing.lookup(host_entry) or existing.lookup(host):
-        return True
 
     transport = None
     try:
-        sock = socket.create_connection((host, int(port or 22)), timeout=timeout)
+        sock = socket.create_connection((host, port_i), timeout=timeout)
         transport = paramiko.Transport(sock)
         transport.start_client(timeout=timeout)
         key = transport.get_remote_server_key()
         if not key:
             return False
-        parent = os.path.dirname(kh_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         existing.add(host_entry, key.get_name(), key)
-        existing.save(kh_path)
-        logger.info("Registered first-seen SSH host key for %s in %s", host_entry, kh_path)
+        existing.save(writable_path)
+        logger.info("Registered first-seen SSH host key for %s in %s", host_entry, writable_path)
         return True
     except (paramiko.SSHException, socket.timeout, OSError) as exc:
         logger.warning("Could not fetch first-seen SSH host key for %s: %s", host_entry, redact_secrets(exc))
@@ -78,6 +174,62 @@ def ensure_host_key_known(host: str, port: int = 22, known_hosts_path: Optional[
                 pass
 
 
+def _connect_keyboard_interactive(
+    ssh: paramiko.SSHClient,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    timeout: int,
+) -> paramiko.SSHClient:
+    """
+    ESXi / PAM keyboard-interactive fallback while preserving strict RejectPolicy host-key checks.
+    VMware ESXi frequently enforces keyboard-interactive (PAM) instead of plain password auth.
+    """
+    transport_cls = getattr(paramiko, "Transport", None)
+    if transport_cls is None:
+        raise paramiko.AuthenticationException("Keyboard-interactive fallback unavailable")
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    transport = transport_cls(sock)
+    try:
+        transport.banner_timeout = timeout
+        transport.auth_timeout = timeout
+        transport.start_client(timeout=timeout)
+
+        server_key = transport.get_remote_server_key()
+        host_entry = f"[{host}]:{port}" if port != 22 else host
+        matched = False
+        for hk in (ssh.get_host_keys(), ssh.get_system_host_keys()):
+            if hk is None:
+                continue
+            entry = hk.lookup(host_entry) or (hk.lookup(host) if port == 22 else None)
+            if entry:
+                expected = entry.get(server_key.get_name())
+                if expected is not None:
+                    if expected == server_key:
+                        matched = True
+                        break
+                    raise paramiko.BadHostKeyException(host_entry, server_key, expected)
+        if not matched:
+            raise paramiko.SSHException(f"Server {host_entry!r} not found in known_hosts")
+
+        def _kbd_handler(title, instructions, prompt_list):
+            return [password for _ in prompt_list]
+
+        transport.auth_interactive(user, _kbd_handler)
+        if not transport.is_authenticated():
+            raise paramiko.AuthenticationException("Keyboard-interactive authentication failed")
+        ssh._transport = transport
+        return ssh
+    except Exception:
+        try:
+            transport.close()
+        except OSError:
+            pass
+        raise
+
+
 def get_ssh_client(
     host: str,
     port: int = 22,
@@ -85,28 +237,39 @@ def get_ssh_client(
     password: str = "",
     timeout: Optional[int] = None,
     known_hosts_path: Optional[str] = None,
-    auto_register_first_seen: bool = False,
+    auto_register_first_seen: Optional[bool] = None,
 ) -> paramiko.SSHClient:
     """
     Creates a hardened Paramiko SSHClient using RejectPolicy and verified known_hosts.
-    Never logs passwords or accepts unknown host keys blindly.
-    When `auto_register_first_seen=True` (for dynamically provisioned panel VMs),
-    registers the host key only if no prior key exists; mismatched keys are always rejected.
+    - Uses Trust-On-First-Use (TOFU) by default unless `SSH_STRICT_KNOWN_HOSTS=1` is set:
+      first-ever connection pins the server's host key; subsequent key changes are always rejected (MITM protection).
+    - Supports both standard password auth and VMware ESXi PAM keyboard-interactive auth.
+    - Never logs passwords or accepts mismatched host keys.
     """
+    host = str(host or "").strip()
+    port_i = int(port or 22)
+    user = (user or "root").strip()
     eff_timeout = int(timeout if timeout is not None else os.getenv("SSH_CONNECT_TIMEOUT", "15"))
     kh_path = get_known_hosts_path(known_hosts_path)
 
+    if auto_register_first_seen is None:
+        strict_flag = (os.getenv("SSH_STRICT_KNOWN_HOSTS", "0") or "").strip().lower()
+        auto_register_first_seen = strict_flag not in {"1", "true", "yes", "on"}
+
     if auto_register_first_seen:
-        ensure_host_key_known(host, port=int(port or 22), known_hosts_path=kh_path, timeout=min(8, eff_timeout))
+        ensure_host_key_known(host, port=port_i, known_hosts_path=kh_path, timeout=min(8, eff_timeout))
 
     ssh = paramiko.SSHClient()
     ssh.load_system_host_keys()
-    if kh_path and os.path.isfile(kh_path):
-        try:
-            ssh.load_host_keys(kh_path)
-        except (OSError, paramiko.SSHException) as exc:
-            logger.warning("Failed to load SSH known_hosts file %s: %s", kh_path, redact_secrets(exc))
-    else:
+    loaded_any = False
+    for candidate in _candidate_known_hosts_files(kh_path):
+        if os.path.isfile(candidate):
+            try:
+                ssh.load_host_keys(candidate)
+                loaded_any = True
+            except (OSError, paramiko.SSHException) as exc:
+                logger.warning("Failed to load SSH known_hosts file %s: %s", candidate, redact_secrets(exc))
+    if not loaded_any:
         logger.warning(
             "SSH known_hosts file not found at %s; unknown hosts will be rejected (RejectPolicy).",
             kh_path,
@@ -116,7 +279,7 @@ def get_ssh_client(
     try:
         ssh.connect(
             host,
-            port=int(port or 22),
+            port=port_i,
             username=user,
             password=password,
             timeout=eff_timeout,
@@ -127,15 +290,26 @@ def get_ssh_client(
         )
         return ssh
     except paramiko.BadHostKeyException as exc:
-        logger.error("SSH host key mismatch for %s:%s (%s)", host, port, redact_secrets(exc, [password]))
+        logger.error("SSH host key mismatch for %s:%s (%s)", host, port_i, redact_secrets(exc, [password]))
         ssh.close()
         raise
     except paramiko.AuthenticationException:
-        logger.warning("SSH authentication failed for %s@%s:%s", user, host, port)
+        # Fallback for VMware ESXi / PAM hosts that require keyboard-interactive auth
+        if password:
+            try:
+                logger.info("Retrying SSH via keyboard-interactive auth for %s@%s:%s", user, host, port_i)
+                return _connect_keyboard_interactive(ssh, host, port_i, user, password, eff_timeout)
+            except paramiko.BadHostKeyException as exc:
+                logger.error("SSH host key mismatch for %s:%s (%s)", host, port_i, redact_secrets(exc, [password]))
+                ssh.close()
+                raise
+            except (paramiko.SSHException, socket.timeout, OSError):
+                pass
+        logger.warning("SSH authentication failed for %s@%s:%s", user, host, port_i)
         ssh.close()
         raise
     except (paramiko.SSHException, socket.timeout, OSError) as exc:
-        logger.error("SSH connection error to %s:%s: %s", host, port, redact_secrets(exc, [password]))
+        logger.error("SSH connection error to %s:%s: %s", host, port_i, redact_secrets(exc, [password]))
         ssh.close()
         raise
 
@@ -146,15 +320,19 @@ create_ssh_client = get_ssh_client
 def test_esxi_connection(host: str, port: int, user: str, password: str) -> Tuple[bool, str]:
     ssh = None
     try:
-        ssh = get_ssh_client(host, port, user, password, timeout=10)
+        ssh = get_ssh_client(host, port, user, password, timeout=12)
         _, stdout, _ = ssh.exec_command("vmware -v", timeout=10)
         version = stdout.read().decode("utf-8", errors="ignore").strip()
         return True, version or "Connected successfully"
     except paramiko.BadHostKeyException:
-        return False, "کلید میزبان (Host Key) در known_hosts مطابقت ندارد."
+        return False, "کلید میزبان (Host Key) در known_hosts مطابقت ندارد؛ اگر سرور را مجدد نصب کرده‌اید روی دکمه «ریست کلید SSH» بزنید."
     except paramiko.AuthenticationException:
-        return False, "احراز هویت SSH ناموفق بود (نام کاربری یا رمز عبور اشتباه است)."
-    except (paramiko.SSHException, socket.timeout, OSError) as exc:
+        return False, "احراز هویت SSH ناموفق بود (نام کاربری/رمز عبور اشتباه است یا دسترسی Password/PAM روی ESXi غیرفعال است)."
+    except ConnectionRefusedError:
+        return False, f"اتصال به پورت {port} رد شد (سرویس SSH روی ESXi فعال نیست یا پورت اشتباه است)."
+    except socket.timeout:
+        return False, f"زمان اتصال به {host}:{port} به پایان رسید (فایروال ESXi یا شبکه سرور پنل دسترسی را بسته است)."
+    except (paramiko.SSHException, OSError) as exc:
         return False, redact_secrets(exc, [password])
     finally:
         if ssh is not None:
