@@ -5653,6 +5653,36 @@ def esxi_hosts_page():
             conn.commit()
             conn.close()
             return redirect(url_for("esxi_hosts_page"))
+        elif action == "edit":
+            try:
+                host_id = int(request.form.get("host_id", 0) or 0)
+            except ValueError:
+                host_id = 0
+            if host_id > 0:
+                name = request.form.get("name", "").strip()
+                ip = request.form.get("ip", "").strip()
+                try:
+                    port = int(request.form.get("port", 22) or 22)
+                except ValueError:
+                    port = 22
+                username = request.form.get("username", "root").strip() or "root"
+                password = request.form.get("password", "").strip()
+                datastore = request.form.get("default_datastore", "datastore1").strip() or "datastore1"
+                network = request.form.get("default_network", "VM Network").strip() or "VM Network"
+                template_vmdk = request.form.get("template_vmdk", "").strip()
+                if password:
+                    c.execute(
+                        "UPDATE esxi_hosts SET name=?, ip=?, port=?, username=?, password=?, default_datastore=?, default_network=?, template_vmdk=? WHERE id=?",
+                        (name, ip, port, username, password, datastore, network, template_vmdk, host_id),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE esxi_hosts SET name=?, ip=?, port=?, username=?, default_datastore=?, default_network=?, template_vmdk=? WHERE id=?",
+                        (name, ip, port, username, datastore, network, template_vmdk, host_id),
+                    )
+                conn.commit()
+            conn.close()
+            return redirect(url_for("esxi_hosts_page"))
 
     c.execute("SELECT id, name, ip, port, username, default_datastore, default_network, template_vmdk FROM esxi_hosts ORDER BY id DESC")
     hosts = [

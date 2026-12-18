@@ -112,6 +112,22 @@
                     <i class="fas fa-plug me-1"></i>
                     تست اتصال
                   </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-outline-warning rounded-pill"
+                    onclick="openEditHostModal(this)"
+                    data-id="{{ host.id }}"
+                    data-name="{{ host.name }}"
+                    data-ip="{{ host.ip }}"
+                    data-port="{{ host.port }}"
+                    data-username="{{ host.username }}"
+                    data-datastore="{{ host.default_datastore }}"
+                    data-network="{{ host.default_network }}"
+                    data-template="{{ host.template_vmdk or '' }}"
+                  >
+                    <i class="fas fa-edit me-1"></i>
+                    ویرایش
+                  </button>
                   <a href="{{ url_for('delete_esxi_host', host_id=host.id) }}" class="btn btn-sm btn-outline-danger rounded-pill" onclick="return confirm('آیا از حذف این هاست مطمئنید؟')">
                     <i class="fas fa-trash me-1"></i>
                     حذف
@@ -133,7 +149,85 @@
   </div>
 </div>
 
+<!-- مودال ویرایش هاست ESXi -->
+<div class="modal fade" id="editEsxiHostModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered">
+    <div class="modal-content bg-dark text-white border border-secondary">
+      <div class="modal-header border-secondary">
+        <h5 class="modal-title d-flex align-items-center gap-2">
+          <i class="fas fa-edit text-warning"></i>
+          ویرایش اطلاعات هاست ESXi
+        </h5>
+        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="بستن"></button>
+      </div>
+      <form method="POST" action="{{ url_for('esxi_hosts_page') }}">
+        <input type="hidden" name="action" value="edit">
+        <input type="hidden" name="host_id" id="edit_host_id">
+        <div class="modal-body">
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label class="form-label small text-muted">نام نمایشی هاست</label>
+              <input type="text" name="name" id="edit_host_name" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small text-muted">IP سرور ESXi</label>
+              <input type="text" name="ip" id="edit_host_ip" class="form-control form-control-sm" style="direction:ltr;" required>
+            </div>
+            <div class="col-md-2">
+              <label class="form-label small text-muted">پورت SSH</label>
+              <input type="number" name="port" id="edit_host_port" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small text-muted">یوزر SSH</label>
+              <input type="text" name="username" id="edit_host_username" class="form-control form-control-sm" style="direction:ltr;" required>
+            </div>
+            <div class="col-md-8">
+              <label class="form-label small text-muted">پسورد جدید (در صورت عدم تغییر، خالی بگذارید)</label>
+              <input type="password" name="password" id="edit_host_password" class="form-control form-control-sm" placeholder="برای حفظ رمز فعلی خالی بگذارید" autocomplete="new-password">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small text-muted">دیتاستور پیش‌فرض</label>
+              <input type="text" name="default_datastore" id="edit_host_datastore" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small text-muted">نام پورت‌گروپ شبکه (vSwitch)</label>
+              <input type="text" name="default_network" id="edit_host_network" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-12">
+              <label class="form-label small text-muted">مسیر تمپلیت دیسک مرجع (Golden Image VMDK)</label>
+              <input type="text" name="template_vmdk" id="edit_host_template" class="form-control form-control-sm" style="direction:ltr;">
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer border-secondary">
+          <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
+          <button type="submit" class="btn btn-sm btn-warning rounded-pill px-4">
+            <i class="fas fa-save me-1"></i>
+            ذخیره تغییرات
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
 <script>
+function openEditHostModal(btn) {
+  document.getElementById('edit_host_id').value = btn.dataset.id || '';
+  document.getElementById('edit_host_name').value = btn.dataset.name || '';
+  document.getElementById('edit_host_ip').value = btn.dataset.ip || '';
+  document.getElementById('edit_host_port').value = btn.dataset.port || '22';
+  document.getElementById('edit_host_username').value = btn.dataset.username || 'root';
+  document.getElementById('edit_host_password').value = '';
+  document.getElementById('edit_host_datastore').value = btn.dataset.datastore || 'datastore1';
+  document.getElementById('edit_host_network').value = btn.dataset.network || 'VM Network';
+  document.getElementById('edit_host_template').value = btn.dataset.template || '';
+  const modalEl = document.getElementById('editEsxiHostModal');
+  if (window.bootstrap && bootstrap.Modal) {
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+  }
+}
+
 function testConnection(hostId) {
   const badge = document.getElementById('host_status_' + hostId);
   badge.className = 'badge bg-warning-subtle text-warning';
