@@ -23,6 +23,12 @@
             <h1 class="fw-extrabold mb-1" style="font-size: 1.4rem;">خوش آمدید! وارد حساب خود شوید</h1>
             <p class="small text-muted mb-4">مدیریت آنی سرورهای مجازی ۱۰ گیگابیت و پنل کاربری</p>
 
+            {% if success_msg %}
+            <div class="alert alert-success py-2 px-3 small mb-3 rounded-3" role="alert">
+                <i class="fas fa-check-circle me-1"></i> {{ success_msg }}
+            </div>
+            {% endif %}
+
             {% if error_msg %}
             <div class="cc-auth-error-box mb-3" role="alert">
                 <i class="fas fa-triangle-exclamation" style="font-size: 1.2rem; color: #F43F5E;"></i>
@@ -42,7 +48,10 @@
                 </div>
 
                 <div>
-                    <label class="form-label">رمز عبور</label>
+                    <div class="d-flex justify-content-between align-items-center mb-1">
+                        <label class="form-label mb-0">رمز عبور</label>
+                        <a href="{{ url_for('forgot_password') }}" class="small text-info text-decoration-none">فراموشی رمز عبور؟</a>
+                    </div>
                     <div class="cc-input-wrap">
                         <input type="password" id="loginPassInput" name="password" class="form-control font-mono {% if error_msg %}is-invalid-anim{% endif %}" placeholder="••••••••" style="padding-left: 38px;" required>
                         <button type="button" class="cc-eye-btn" onclick="togglePass('loginPassInput', this)" title="نمایش رمز">

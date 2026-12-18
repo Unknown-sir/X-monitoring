@@ -367,6 +367,17 @@ def init_db():
         )"""
     )
     c.execute(
+        """CREATE TABLE IF NOT EXISTS password_reset_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            code_hash TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            attempts INTEGER DEFAULT 0,
+            used INTEGER DEFAULT 0,
+            created_at TEXT
+        )"""
+    )
+    c.execute(
         """CREATE TABLE IF NOT EXISTS esxi_hosts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT,
@@ -2337,7 +2348,8 @@ def login():
             return redirect(get_first_allowed_route(user[0], user[3]))
         conn.close()
         error_msg = "نام کاربری یا رمز عبور اشتباه است!"
-    return render_template("login.html", error_msg=error_msg)
+    success_msg = "رمز عبور شما با موفقیت تغییر یافت. اکنون با رمز جدید وارد شوید." if request.args.get("reset") == "1" else None
+    return render_template("login.html", error_msg=error_msg, success_msg=success_msg)
 
 
 _ANTI_BOT_RATE_LOCK = threading.Lock()
@@ -2396,7 +2408,7 @@ def _build_captcha_svg(code: str) -> str:
 
 @app.route("/captcha/<scope>.svg")
 def captcha_svg(scope):
-    clean_scope = scope if scope in ("register", "ticket") else "general"
+    clean_scope = scope if scope in ("register", "ticket", "forgot") else "general"
     code = "".join(secrets.choice(_CAPTCHA_CHARS) for _ in range(5))
     session[f"captcha_{clean_scope}"] = {"code": code, "ts": time.time()}
     svg = _build_captcha_svg(code)
@@ -2421,6 +2433,128 @@ def verify_captcha(scope: str, raw_input: str, honeypot_val: str = "") -> tuple[
     if not user_code or not expected or not secrets.compare_digest(user_code, expected):
         return False, "کد امنیتی (کپچا) اشتباه وارد شده است."
     return True, "OK"
+
+
+@app.route("/forgot_password", methods=["GET", "POST"])
+def forgot_password():
+    error_msg = None
+    info_msg = None
+    step = "request"
+    username_val = (request.form.get("username") or "").strip()
+
+    if request.method == "POST":
+        action = (request.form.get("action") or "request").strip()
+        client_ip = get_client_ip() or "unknown"
+
+        if action == "request":
+            captcha_in = request.form.get("captcha_code", "")
+            hp_val = request.form.get("website_hp", "")
+            ok_cap, cap_err = verify_captcha("forgot", captcha_in, hp_val)
+            if not ok_cap:
+                error_msg = cap_err
+            elif not username_val:
+                error_msg = "لطفاً نام کاربری خود را وارد کنید."
+            elif not _check_form_rate_limit(f"forgot_ip:{client_ip}", max_hits=6, window_sec=600.0):
+                error_msg = "تعداد درخواست‌های بازیابی رمز بیش از حد مجاز است؛ لطفاً ۱۰ دقیقه دیگر تلاش کنید."
+            elif not _check_form_rate_limit(f"forgot_u:{username_val.lower()}", max_hits=4, window_sec=600.0):
+                error_msg = "برای این نام کاربری اخیراً کد ارسال شده است؛ لطفاً چند دقیقه دیگر تلاش کنید."
+            else:
+                conn = get_db_connection()
+                c = conn.cursor()
+                c.execute(
+                    "SELECT id, username, role, telegram_chat_id, active, COALESCE(is_banned, 0) FROM users WHERE username=?",
+                    (username_val,),
+                )
+                u_row = c.fetchone()
+                if u_row and u_row[2] == "user" and int(u_row[4] or 0) == 1 and int(u_row[5] or 0) == 0:
+                    tg_chat = (u_row[3] or "").strip()
+                    if tg_chat and tg_chat != "YOUR_CHAT_ID":
+                        otp_code = f"{secrets.randbelow(900000) + 100000}"
+                        code_hash = hashlib.sha256(otp_code.encode("utf-8")).hexdigest()
+                        now_ts = time.time()
+                        expires_at = now_ts + 600.0
+                        now_iso = datetime.datetime.utcnow().isoformat()
+                        c.execute("UPDATE password_reset_tokens SET used=1 WHERE user_id=? AND used=0", (u_row[0],))
+                        c.execute(
+                            "INSERT INTO password_reset_tokens (user_id, code_hash, expires_at, attempts, used, created_at) "
+                            "VALUES (?, ?, ?, 0, 0, ?)",
+                            (u_row[0], code_hash, expires_at, now_iso),
+                        )
+                        conn.commit()
+                        send_telegram_alert(
+                            tg_chat,
+                            f"🔐 *کد بازیابی رمز عبور آیرون کور کلود*\n\n"
+                            f"👤 نام کاربری: `{u_row[1]}`\n"
+                            f"🔢 کد تایید یک‌بارمصرف: `{otp_code}`\n"
+                            f"⏳ اعتبار: ۱۰ دقیقه\n\n"
+                            f"اگر این درخواست از طرف شما نبوده، این پیام را نادیده بگیرید.",
+                        )
+                conn.close()
+                step = "verify"
+                info_msg = "اگر نام کاربری معتبر بوده و چت‌آیدی تلگرام در حساب شما ثبت شده باشد، کد تایید ۶ رقمی ارسال شد."
+
+        elif action == "verify":
+            step = "verify"
+            otp_raw = (request.form.get("otp_code") or "").strip().translate(_FA_AR_DIGIT_TRANS)
+            new_pw = (request.form.get("new_password") or "").strip()
+            confirm_pw = (request.form.get("confirm_password") or "").strip()
+
+            if not username_val or not otp_raw:
+                error_msg = "لطفاً کد تایید ۶ رقمی را وارد کنید."
+            elif len(new_pw) < 6:
+                error_msg = "رمز عبور جدید باید حداقل ۶ کاراکتر باشد."
+            elif new_pw != confirm_pw:
+                error_msg = "رمز عبور جدید و تکرار آن یکسان نیستند."
+            else:
+                conn = get_db_connection()
+                c = conn.cursor()
+                c.execute(
+                    "SELECT id, username, role, telegram_chat_id, active, COALESCE(is_banned, 0) FROM users WHERE username=?",
+                    (username_val,),
+                )
+                u_row = c.fetchone()
+                if not u_row or u_row[2] != "user" or int(u_row[4] or 0) != 1 or int(u_row[5] or 0) == 1:
+                    conn.close()
+                    error_msg = "کد تایید نامعتبر یا منقضی شده است."
+                else:
+                    c.execute(
+                        "SELECT id, code_hash, expires_at, attempts FROM password_reset_tokens "
+                        "WHERE user_id=? AND used=0 ORDER BY id DESC LIMIT 1",
+                        (u_row[0],),
+                    )
+                    tok = c.fetchone()
+                    now_ts = time.time()
+                    if not tok or now_ts > float(tok[2]) or int(tok[3] or 0) >= 5:
+                        if tok:
+                            c.execute("UPDATE password_reset_tokens SET used=1 WHERE id=?", (tok[0],))
+                            conn.commit()
+                        conn.close()
+                        error_msg = "کد تایید منقضی شده یا تعداد تلاش‌های مجاز تمام شده است؛ لطفاً کد جدید دریافت کنید."
+                    else:
+                        calc_hash = hashlib.sha256(otp_raw.encode("utf-8")).hexdigest()
+                        if not secrets.compare_digest(calc_hash, tok[1]):
+                            c.execute("UPDATE password_reset_tokens SET attempts = attempts + 1 WHERE id=?", (tok[0],))
+                            conn.commit()
+                            conn.close()
+                            error_msg = "کد تایید واردشده اشتباه است."
+                        else:
+                            c.execute("UPDATE users SET password=? WHERE id=?", (generate_password_hash(new_pw), u_row[0]))
+                            c.execute("UPDATE password_reset_tokens SET used=1 WHERE user_id=?", (u_row[0],))
+                            conn.commit()
+                            conn.close()
+                            tg_chat = (u_row[3] or "").strip()
+                            if tg_chat and tg_chat != "YOUR_CHAT_ID":
+                                send_telegram_alert(tg_chat, f"✅ رمز عبور حساب کاربری `{u_row[1]}` در آیرون کور کلود با موفقیت تغییر یافت.")
+                            logging.info("Password reset completed via Telegram OTP for user '%s'", u_row[1])
+                            return redirect(url_for("login", reset="1"))
+
+    return render_template(
+        "forgot_password.html",
+        step=step,
+        username_val=username_val,
+        error_msg=error_msg,
+        info_msg=info_msg,
+    )
 
 
 @app.route("/register", methods=["GET", "POST"])

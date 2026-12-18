@@ -150,7 +150,7 @@
 </div>
 
 <!-- مودال ویرایش هاست ESXi -->
-<div class="modal fade" id="editEsxiHostModal" tabindex="-1" aria-hidden="true">
+<div class="modal fade" id="editEsxiHostModal" tabindex="-1" aria-hidden="true" style="z-index: 1060;">
   <div class="modal-dialog modal-lg modal-dialog-centered">
     <div class="modal-content bg-dark text-white border border-secondary">
       <div class="modal-header border-secondary">
@@ -223,6 +223,9 @@ function openEditHostModal(btn) {
   document.getElementById('edit_host_network').value = btn.dataset.network || 'VM Network';
   document.getElementById('edit_host_template').value = btn.dataset.template || '';
   const modalEl = document.getElementById('editEsxiHostModal');
+  if (modalEl && modalEl.parentNode !== document.body) {
+    document.body.appendChild(modalEl);
+  }
   if (window.bootstrap && bootstrap.Modal) {
     bootstrap.Modal.getOrCreateInstance(modalEl).show();
   }
