@@ -1258,6 +1258,7 @@ def get_system_settings() -> dict:
     defaults = {
         "telegram_proxy": DEFAULT_TELEGRAM_PROXY,
         "telegram_bot_token": TELEGRAM_TOKEN if TELEGRAM_TOKEN != "YOUR_BOT_TOKEN" else "",
+        "telegram_bot_username": "",
         "admin_chat_id": ADMIN_CHAT_ID if ADMIN_CHAT_ID != "YOUR_CHAT_ID" else "",
         "bank_card_number": "6037-9975-0000-0000",
         "bank_card_holder": "مدیریت آیرون کور کلود",
@@ -2699,6 +2700,8 @@ def forgot_password():
                             logging.info("Password reset completed via Telegram OTP for user '%s'", u_row[1])
                             return redirect(url_for("login", reset="1"))
 
+    cfg_fp = get_system_settings()
+    bot_username = (cfg_fp.get("telegram_bot_username") or "").replace("https://t.me/", "").replace("t.me/", "").lstrip("@").strip()
     return render_template(
         "forgot_password.html",
         mode=mode,
@@ -2708,6 +2711,7 @@ def forgot_password():
         error_msg=error_msg,
         info_msg=info_msg,
         submitted_tracking=submitted_tracking,
+        bot_username=bot_username,
     )
 
 
@@ -5712,6 +5716,7 @@ def admin_settings_page():
                 "bank_sheba",
                 "bank_name",
                 "telegram_bot_token",
+                "telegram_bot_username",
                 "admin_chat_id",
                 "telegram_proxy",
                 "traffic_billing_mode",
@@ -5719,7 +5724,10 @@ def admin_settings_page():
             ]
             for f_key in fields:
                 if f_key in request.form:
-                    set_system_setting(f_key, request.form.get(f_key, ""))
+                    val = request.form.get(f_key, "").strip()
+                    if f_key == "telegram_bot_username":
+                        val = val.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").strip()
+                    set_system_setting(f_key, val)
             msg = "تنظیمات درگاه کارت‌به‌کارت، ربات تلگرام و پروکسی با موفقیت ذخیره و به صورت زنده اعمال شد."
         elif action == "setup_domain_ssl":
             if session.get("role") != "owner" and session.get("username") != OWNER_USERNAME:
@@ -5748,6 +5756,8 @@ def admin_settings_page():
             res = tg_api_request("getMe", timeout=12)
             if res.get("ok"):
                 bot_u = res.get("result", {}).get("username", "Bot")
+                if bot_u and bot_u != "Bot":
+                    set_system_setting("telegram_bot_username", bot_u.lstrip("@"))
                 cfg = get_system_settings()
                 if cfg.get("admin_chat_id"):
                     tg_api_request(

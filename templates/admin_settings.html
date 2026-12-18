@@ -79,6 +79,11 @@
                         <input type="text" name="telegram_bot_token" value="{{ settings.telegram_bot_token }}" class="form-control font-mono" placeholder="123456789:ABCdef...">
                     </div>
                     <div>
+                        <label class="form-label"><i class="fab fa-telegram text-info me-1"></i> آیدی (یوزرنیم) ربات تلگرام (برای نمایش به کاربران در صفحه فراموشی رمز)</label>
+                        <input type="text" name="telegram_bot_username" value="{{ settings.telegram_bot_username }}" class="form-control font-mono" style="direction:ltr;" placeholder="@IronCoreCloudBot">
+                        <div class="small text-muted mt-1">این آیدی به شکل لینک مستقیم استارت در صفحه فراموشی رمز به مشتری نمایش داده می‌شود (با زدن دکمه «تست اتصال ربات» نیز خودکار پر می‌شود).</div>
+                    </div>
+                    <div>
                         <label class="form-label">چت آیدی عددی مدیر (Admin Chat ID جهت دریافت فیش‌ها)</label>
                         <input type="text" name="admin_chat_id" value="{{ settings.admin_chat_id }}" class="form-control font-mono" placeholder="مثلاً 987654321">
                     </div>
