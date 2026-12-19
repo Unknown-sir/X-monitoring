@@ -2321,14 +2321,41 @@ def get_capacity_snapshot(plans=None) -> dict:
     conn = get_db_connection()
     c = conn.cursor()
 
-    c.execute(
-        """SELECT id, name, ip, port, default_datastore,
-                  COALESCE(total_cpu_cores, 0), COALESCE(total_ram_gb, 0), COALESCE(total_disk_gb, 0),
-                  COALESCE(reserved_cpu_cores, 0), COALESCE(reserved_ram_gb, 0), COALESCE(reserved_disk_gb, 0),
-                  COALESCE(sales_enabled, 1)
-           FROM esxi_hosts ORDER BY id ASC"""
-    )
-    host_rows = c.fetchall()
+    try:
+        c.execute(
+            """SELECT id, name, ip, port, default_datastore,
+                      COALESCE(total_cpu_cores, 0), COALESCE(total_ram_gb, 0), COALESCE(total_disk_gb, 0),
+                      COALESCE(reserved_cpu_cores, 0), COALESCE(reserved_ram_gb, 0), COALESCE(reserved_disk_gb, 0),
+                      COALESCE(sales_enabled, 1)
+               FROM esxi_hosts ORDER BY id ASC"""
+        )
+        host_rows = c.fetchall()
+    except sqlite3.OperationalError:
+        c.execute("PRAGMA table_info(esxi_hosts)")
+        eh_cols = [info[1] for info in c.fetchall()]
+        for eh_col, eh_type in [
+            ("total_cpu_cores", "INTEGER DEFAULT 0"),
+            ("total_ram_gb", "INTEGER DEFAULT 0"),
+            ("total_disk_gb", "INTEGER DEFAULT 0"),
+            ("reserved_cpu_cores", "INTEGER DEFAULT 0"),
+            ("reserved_ram_gb", "INTEGER DEFAULT 0"),
+            ("reserved_disk_gb", "INTEGER DEFAULT 0"),
+            ("sales_enabled", "INTEGER DEFAULT 1"),
+        ]:
+            if eh_col not in eh_cols:
+                try:
+                    c.execute(f"ALTER TABLE esxi_hosts ADD COLUMN {eh_col} {eh_type}")
+                except Exception:
+                    pass
+        conn.commit()
+        c.execute(
+            """SELECT id, name, ip, port, default_datastore,
+                      COALESCE(total_cpu_cores, 0), COALESCE(total_ram_gb, 0), COALESCE(total_disk_gb, 0),
+                      COALESCE(reserved_cpu_cores, 0), COALESCE(reserved_ram_gb, 0), COALESCE(reserved_disk_gb, 0),
+                      COALESCE(sales_enabled, 1)
+               FROM esxi_hosts ORDER BY id ASC"""
+        )
+        host_rows = c.fetchall()
 
     # Sum active server resources per ESXi host
     c.execute(
@@ -3104,6 +3131,8 @@ def order_vps_page():
     if is_user_kyc_blocked(session["user_id"], session.get("role", "user")):
         return redirect(url_for("kyc_page"))
     plans = get_active_plans()
+    cap_snap = get_capacity_snapshot(plans=plans)
+    attach_stock_to_plans(plans, cap_snap)
     os_templates = get_active_os_templates()
     selected_code = request.args.get("plan", "gold")
     store_mode = request.args.get("mode", "monthly").strip()

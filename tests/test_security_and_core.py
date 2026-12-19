@@ -461,5 +461,18 @@ class TestCapacityAndIpPriorityInventory(unittest.TestCase):
         self.assertEqual(snap_paused["plans_by_id"][1]["stock_count"], 0)
         self.assertFalse(snap_paused["plans_by_id"][1]["in_stock"])
 
+    def test_order_vps_page_defines_cap_snap_before_use(self):
+        app_src = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src, filename="app.py")
+        fn_map = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        for fn_name in ("order_vps_page", "landing", "admin_capacity_page"):
+            self.assertIn(fn_name, fn_map)
+            fn = fn_map[fn_name]
+            assigned = {
+                node.id for node in ast.walk(fn)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            }
+            self.assertIn("cap_snap", assigned, f"cap_snap must be assigned inside {fn_name}()")
+
 if __name__ == "__main__":
     unittest.main()
