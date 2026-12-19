@@ -1450,3 +1450,304 @@ def change_linux_root_password_via_ssh(
         safe_err = redact_secrets(ex, [current_password or "", new_password])
         logger.error("Failed to change root password on %s: %s", vm_ip, safe_err)
         return False, f"اتصال به سرور ({vm_ip}) برقرار نشد: {safe_err}"
+
+
+# ==============================================================================
+# ESXi Host Hardware Capacity Detection & IP-Priority Inventory Engine
+# ==============================================================================
+def get_esxi_host_capacity(
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    datastore: str = "datastore1",
+    timeout: int = 12,
+) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Reads physical CPU threads/cores, physical RAM (GB), and datastore total/free capacity (GB)
+    directly from an ESXi host via SSH.
+    """
+    ssh = None
+    try:
+        ssh = get_ssh_client(host, port, user, password, timeout=timeout)
+        safe_ds = shlex.quote(f"/vmfs/volumes/{(datastore or 'datastore1').strip()}")
+        cmd = (
+            "echo '===CPU==='; esxcli hardware cpu global get 2>/dev/null || vim-cmd hostsvc/hostsummary 2>/dev/null; "
+            "echo '===MEM==='; esxcli hardware memory get 2>/dev/null; "
+            f"echo '===DS==='; df -k {safe_ds} 2>/dev/null || df -k /vmfs/volumes/datastore1 2>/dev/null"
+        )
+        _, out, err = _exec_wait(ssh, cmd, timeout=timeout)
+
+        cpu_threads = 0
+        cpu_cores = 0
+        ram_gb = 0
+        disk_total_gb = 0
+        disk_free_gb = 0
+
+        m_threads = re.search(r"CPU Threads:\s*(\d+)", out) or re.search(r"numCpuThreads\s*=\s*(\d+)", out)
+        m_cores = re.search(r"CPU Cores:\s*(\d+)", out) or re.search(r"numCpuCores\s*=\s*(\d+)", out)
+        if m_threads:
+            cpu_threads = int(m_threads.group(1))
+        if m_cores:
+            cpu_cores = int(m_cores.group(1))
+        eff_cpus = cpu_threads or cpu_cores
+
+        m_mem = re.search(r"Physical Memory:\s*(\d+)\s*Bytes", out, re.IGNORECASE)
+        if m_mem:
+            ram_gb = max(1, int(round(int(m_mem.group(1)) / (1024 ** 3))))
+
+        ds_section = out.split("===DS===")[-1] if "===DS===" in out else ""
+        for line in ds_section.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[1].isdigit() and parts[3].isdigit():
+                disk_total_gb = max(1, int(round(int(parts[1]) / (1024 ** 2))))
+                disk_free_gb = max(0, int(round(int(parts[3]) / (1024 ** 2))))
+                break
+
+        if eff_cpus <= 0 and ram_gb <= 0 and disk_total_gb <= 0:
+            return False, {"error": f"امکان استخراج اطلاعات سخت‌افزاری از ESXi وجود نداشت. {err[:120]}"}
+
+        return True, {
+            "total_cpu_cores": eff_cpus,
+            "physical_cpu_cores": cpu_cores,
+            "physical_cpu_threads": cpu_threads,
+            "total_ram_gb": ram_gb,
+            "total_disk_gb": disk_total_gb,
+            "free_disk_gb": disk_free_gb,
+        }
+    except paramiko.BadHostKeyException:
+        return False, {"error": "کلید میزبان (Host Key) مطابقت ندارد؛ ابتدا از «ریست کلید SSH» استفاده کنید."}
+    except paramiko.AuthenticationException:
+        return False, {"error": "احراز هویت SSH ناموفق بود."}
+    except (paramiko.SSHException, socket.timeout, OSError) as exc:
+        return False, {"error": redact_secrets(exc, [password])}
+    finally:
+        if ssh is not None:
+            try:
+                ssh.close()
+            except OSError:
+                pass
+
+
+def calculate_plan_inventory(
+    hosts: List[Dict[str, Any]],
+    plans: List[Dict[str, Any]],
+    free_ips: int,
+    reserved_ips: int = 0,
+    cpu_overcommit: float = 1.0,
+    sales_paused: bool = False,
+) -> Dict[str, Any]:
+    """
+    Pure capacity & sellable stock calculator.
+    - Subtracts allocated VM resources and host safety reserves from each ESXi host's defined capacity.
+    - Computes per-plan hardware slots per host (since a VM cannot span two ESXi hosts) and sums across enabled hosts.
+    - Enforces IP-priority bottleneck rule: sellable_stock = min(sellable_ips, max_by_hardware).
+      Example: if sellable_ips == 8 and hardware allows 16 servers, sellable_stock == 8 (bottleneck: IP).
+    """
+    overcommit = max(0.5, min(8.0, float(cpu_overcommit or 1.0)))
+    free_ips_i = max(0, int(free_ips or 0))
+    reserved_ips_i = max(0, int(reserved_ips or 0))
+    sellable_ips = max(0, free_ips_i - reserved_ips_i)
+
+    host_summaries: List[Dict[str, Any]] = []
+    tot_alloc_cpu = 0
+    tot_used_cpu = 0
+    tot_rem_cpu = 0
+    tot_alloc_ram = 0.0
+    tot_used_ram = 0.0
+    tot_rem_ram = 0.0
+    tot_alloc_disk = 0
+    tot_used_disk = 0
+    tot_rem_disk = 0
+    configured_enabled_hosts = 0
+
+    for h in hosts:
+        t_cpu = max(0, int(h.get("total_cpu_cores") or 0))
+        t_ram = max(0, int(h.get("total_ram_gb") or 0))
+        t_disk = max(0, int(h.get("total_disk_gb") or 0))
+        r_cpu = max(0, int(h.get("reserved_cpu_cores") or 0))
+        r_ram = max(0, int(h.get("reserved_ram_gb") or 0))
+        r_disk = max(0, int(h.get("reserved_disk_gb") or 0))
+        u_cpu = max(0, int(h.get("used_cpu_cores") or 0))
+        u_ram = max(0.0, round(float(h.get("used_ram_gb") or 0.0), 2))
+        u_disk = max(0, int(h.get("used_disk_gb") or 0))
+        vm_cnt = max(0, int(h.get("vm_count") or 0))
+        sales_en = bool(h.get("sales_enabled", True))
+
+        eff_total_cpu = int(math.floor(t_cpu * overcommit)) if t_cpu > 0 else 0
+        alloc_cpu = max(0, eff_total_cpu - r_cpu)
+        alloc_ram = max(0.0, float(t_ram - r_ram))
+        alloc_disk = max(0, t_disk - r_disk)
+
+        rem_cpu = max(0, alloc_cpu - u_cpu)
+        rem_ram = max(0.0, round(alloc_ram - u_ram, 2))
+        rem_disk = max(0, alloc_disk - u_disk)
+
+        configured = (t_cpu > 0 and t_ram > 0 and t_disk > 0)
+        if sales_en and configured:
+            configured_enabled_hosts += 1
+            tot_alloc_cpu += alloc_cpu
+            tot_used_cpu += u_cpu
+            tot_rem_cpu += rem_cpu
+            tot_alloc_ram += alloc_ram
+            tot_used_ram += u_ram
+            tot_rem_ram += rem_ram
+            tot_alloc_disk += alloc_disk
+            tot_used_disk += u_disk
+            tot_rem_disk += rem_disk
+
+        host_summaries.append({
+            **h,
+            "total_cpu_cores": t_cpu,
+            "effective_total_cpu": eff_total_cpu,
+            "total_ram_gb": t_ram,
+            "total_disk_gb": t_disk,
+            "reserved_cpu_cores": r_cpu,
+            "reserved_ram_gb": r_ram,
+            "reserved_disk_gb": r_disk,
+            "allocatable_cpu": alloc_cpu,
+            "allocatable_ram_gb": round(alloc_ram, 2),
+            "allocatable_disk_gb": alloc_disk,
+            "used_cpu_cores": u_cpu,
+            "used_ram_gb": round(u_ram, 2),
+            "used_disk_gb": u_disk,
+            "remaining_cpu": rem_cpu,
+            "remaining_ram_gb": round(rem_ram, 2),
+            "remaining_disk_gb": rem_disk,
+            "cpu_pct": min(100, int(round((u_cpu / alloc_cpu) * 100))) if alloc_cpu > 0 else 0,
+            "ram_pct": min(100, int(round((u_ram / alloc_ram) * 100))) if alloc_ram > 0 else 0,
+            "disk_pct": min(100, int(round((u_disk / alloc_disk) * 100))) if alloc_disk > 0 else 0,
+            "vm_count": vm_cnt,
+            "sales_enabled": sales_en,
+            "capacity_configured": configured,
+        })
+
+    def _eval_spec(p_cpus: int, p_ram_gb: float, p_disk_gb: int) -> Dict[str, Any]:
+        c_req = max(1, int(p_cpus or 1))
+        r_req = max(0.5, float(p_ram_gb or 1))
+        d_req = max(1, int(p_disk_gb or 10))
+
+        by_cpu = 0
+        by_ram = 0
+        by_disk = 0
+        by_hw = 0
+        for hs in host_summaries:
+            if not hs["sales_enabled"] or not hs["capacity_configured"]:
+                continue
+            hc = int(hs["remaining_cpu"] // c_req)
+            hr = int(hs["remaining_ram_gb"] // r_req)
+            hd = int(hs["remaining_disk_gb"] // d_req)
+            by_cpu += hc
+            by_ram += hr
+            by_disk += hd
+            by_hw += min(hc, hr, hd)
+
+        if sales_paused:
+            stock = 0
+            bottleneck = "paused"
+            bottleneck_fa = "فروش موقتاً متوقف شده است"
+        elif configured_enabled_hosts > 0:
+            stock = min(sellable_ips, by_hw)
+            if sellable_ips <= by_hw:
+                bottleneck = "ip"
+                bottleneck_fa = "اتمام آی‌پی آزاد" if sellable_ips == 0 else "محدودیت آی‌پی (اولویت فروش)"
+            else:
+                # Hardware is the tighter constraint
+                if by_cpu <= by_ram and by_cpu <= by_disk:
+                    bottleneck = "cpu"
+                    bottleneck_fa = "محدودیت پردازنده (CPU)"
+                elif by_ram <= by_cpu and by_ram <= by_disk:
+                    bottleneck = "ram"
+                    bottleneck_fa = "محدودیت حافظه رم (RAM)"
+                else:
+                    bottleneck = "disk"
+                    bottleneck_fa = "محدودیت فضای دیسک (SSD)"
+        else:
+            # No ESXi host hardware capacity defined yet -> still enforce IP pool
+            stock = sellable_ips
+            bottleneck = "ip_only"
+            bottleneck_fa = "اتمام آی‌پی آزاد" if sellable_ips == 0 else "فقط بر اساس آی‌پی (ظرفیت هاست تعریف نشده)"
+
+        return {
+            "max_by_cpu": by_cpu,
+            "max_by_ram": by_ram,
+            "max_by_disk": by_disk,
+            "max_by_hw": by_hw,
+            "sellable_ips": sellable_ips,
+            "stock_count": max(0, int(stock)),
+            "in_stock": stock > 0,
+            "bottleneck": bottleneck,
+            "bottleneck_fa": bottleneck_fa,
+        }
+
+    plan_inventory: Dict[int, Dict[str, Any]] = {}
+    plan_rows: List[Dict[str, Any]] = []
+    for p in plans:
+        ev = _eval_spec(int(p.get("cpus") or 1), float(p.get("ram_gb") or 1), int(p.get("disk_gb") or 20))
+        row = {
+            "id": p.get("id"),
+            "code": p.get("code"),
+            "name_fa": p.get("name_fa"),
+            "cpus": int(p.get("cpus") or 1),
+            "ram_gb": int(p.get("ram_gb") or 1),
+            "disk_gb": int(p.get("disk_gb") or 20),
+            **ev,
+        }
+        if p.get("id") is not None:
+            plan_inventory[int(p["id"])] = row
+        plan_rows.append(row)
+
+    test_1h_eval = _eval_spec(1, 2, 20)
+
+    return {
+        "hosts": host_summaries,
+        "configured_enabled_hosts": configured_enabled_hosts,
+        "free_ips": free_ips_i,
+        "reserved_ips": reserved_ips_i,
+        "sellable_ips": sellable_ips,
+        "cpu_overcommit": overcommit,
+        "sales_paused": bool(sales_paused),
+        "totals": {
+            "allocatable_cpu": tot_alloc_cpu,
+            "used_cpu": tot_used_cpu,
+            "remaining_cpu": tot_rem_cpu,
+            "allocatable_ram_gb": round(tot_alloc_ram, 2),
+            "used_ram_gb": round(tot_used_ram, 2),
+            "remaining_ram_gb": round(tot_rem_ram, 2),
+            "allocatable_disk_gb": tot_alloc_disk,
+            "used_disk_gb": tot_used_disk,
+            "remaining_disk_gb": tot_rem_disk,
+        },
+        "plans_by_id": plan_inventory,
+        "plan_rows": plan_rows,
+        "test_1h": test_1h_eval,
+    }
+
+
+def select_best_host_for_spec(
+    host_summaries: List[Dict[str, Any]],
+    cpus: int,
+    ram_gb: float,
+    disk_gb: int,
+) -> Optional[int]:
+    """Selects the enabled ESXi host with the most remaining headroom that fits the requested VM spec."""
+    candidates = []
+    for hs in host_summaries:
+        if not hs.get("sales_enabled"):
+            continue
+        if hs.get("capacity_configured"):
+            if (
+                hs["remaining_cpu"] >= cpus
+                and hs["remaining_ram_gb"] >= ram_gb
+                and hs["remaining_disk_gb"] >= disk_gb
+            ):
+                score = (hs["remaining_ram_gb"], hs["remaining_cpu"], hs["remaining_disk_gb"])
+                candidates.append((score, hs["id"]))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    # Fallback to first enabled host if hardware capacity isn't configured yet
+    for hs in host_summaries:
+        if hs.get("sales_enabled"):
+            return hs["id"]
+    return host_summaries[0]["id"] if host_summaries else None

@@ -406,6 +406,22 @@ def init_db():
             created_at TEXT
         )"""
     )
+    c.execute("PRAGMA table_info(esxi_hosts)")
+    eh_cols = [info[1] for info in c.fetchall()]
+    for eh_col, eh_type in [
+        ("total_cpu_cores", "INTEGER DEFAULT 0"),
+        ("total_ram_gb", "INTEGER DEFAULT 0"),
+        ("total_disk_gb", "INTEGER DEFAULT 0"),
+        ("reserved_cpu_cores", "INTEGER DEFAULT 0"),
+        ("reserved_ram_gb", "INTEGER DEFAULT 0"),
+        ("reserved_disk_gb", "INTEGER DEFAULT 0"),
+        ("sales_enabled", "INTEGER DEFAULT 1"),
+    ]:
+        if eh_col not in eh_cols:
+            try:
+                c.execute(f"ALTER TABLE esxi_hosts ADD COLUMN {eh_col} {eh_type}")
+            except Exception:
+                pass
     c.execute(
         """CREATE TABLE IF NOT EXISTS ip_pool (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1274,6 +1290,11 @@ def get_system_settings() -> dict:
         "max_disk_gb_pool": "1000",
         "traffic_billing_mode": "download",
         "last_hourly_traffic_report_at": "",
+        "capacity_enforce_stock": "1",
+        "capacity_show_stock_count": "1",
+        "capacity_reserved_ips": "0",
+        "capacity_cpu_overcommit": "1.0",
+        "capacity_sales_paused": "0",
     }
     try:
         conn = get_db_connection()
@@ -1507,10 +1528,27 @@ def _execute_vps_provisioning(c, user_id: int, username: str, plan_id: int, vm_l
             "",
         )
 
-    c.execute(
-        "SELECT id, ip, port, username, password, default_datastore, default_network, template_vmdk FROM esxi_hosts ORDER BY id ASC LIMIT 1"
-    )
-    esxi_row = c.fetchone()
+    req_cpus = 1 if billing_type == "test_1h" else int(cpus or 1)
+    req_ram_gb = 2.0 if billing_type == "test_1h" else float(ram_gb or 1)
+    req_disk_gb = 20 if billing_type == "test_1h" else int(disk_gb or 20)
+    try:
+        cap_snap_prov = get_capacity_snapshot(plans=[])
+        best_host_id = esxi_manager.select_best_host_for_spec(
+            cap_snap_prov["hosts"], req_cpus, req_ram_gb, req_disk_gb
+        )
+    except Exception:
+        best_host_id = None
+    if best_host_id:
+        c.execute(
+            "SELECT id, ip, port, username, password, default_datastore, default_network, template_vmdk FROM esxi_hosts WHERE id=?",
+            (best_host_id,),
+        )
+        esxi_row = c.fetchone()
+    else:
+        c.execute(
+            "SELECT id, ip, port, username, password, default_datastore, default_network, template_vmdk FROM esxi_hosts ORDER BY id ASC LIMIT 1"
+        )
+        esxi_row = c.fetchone()
     esxi_host_id = esxi_row[0] if esxi_row else None
     vmid = None
 
@@ -2263,6 +2301,123 @@ def get_active_plans():
     return plans
 
 
+def get_capacity_snapshot(plans=None) -> dict:
+    """Computes live ESXi hardware remaining capacity, IP pool availability, and per-plan sellable stock."""
+    if plans is None:
+        plans = get_active_plans()
+    sys_cfg = get_system_settings()
+    try:
+        reserved_ips = max(0, int(sys_cfg.get("capacity_reserved_ips", "0") or 0))
+    except ValueError:
+        reserved_ips = 0
+    try:
+        cpu_overcommit = max(0.5, min(8.0, float(sys_cfg.get("capacity_cpu_overcommit", "1.0") or 1.0)))
+    except ValueError:
+        cpu_overcommit = 1.0
+    sales_paused = str(sys_cfg.get("capacity_sales_paused", "0")).strip() == "1"
+    enforce_stock = str(sys_cfg.get("capacity_enforce_stock", "1")).strip() == "1"
+    show_stock_count = str(sys_cfg.get("capacity_show_stock_count", "1")).strip() == "1"
+
+    conn = get_db_connection()
+    c = conn.cursor()
+
+    c.execute(
+        """SELECT id, name, ip, port, default_datastore,
+                  COALESCE(total_cpu_cores, 0), COALESCE(total_ram_gb, 0), COALESCE(total_disk_gb, 0),
+                  COALESCE(reserved_cpu_cores, 0), COALESCE(reserved_ram_gb, 0), COALESCE(reserved_disk_gb, 0),
+                  COALESCE(sales_enabled, 1)
+           FROM esxi_hosts ORDER BY id ASC"""
+    )
+    host_rows = c.fetchall()
+
+    # Sum active server resources per ESXi host
+    c.execute(
+        """SELECT esxi_host_id,
+                  COUNT(*),
+                  COALESCE(SUM(COALESCE(cpus, 0)), 0),
+                  COALESCE(SUM(COALESCE(ram_mb, 0)), 0),
+                  COALESCE(SUM(COALESCE(disk_gb, 0)), 0)
+           FROM servers
+           WHERE COALESCE(active, 1) = 1
+           GROUP BY esxi_host_id"""
+    )
+    usage_by_host = {}
+    unassigned_servers = {"count": 0, "cpus": 0, "ram_gb": 0.0, "disk_gb": 0}
+    for r in c.fetchall():
+        hid, cnt, sum_cpu, sum_ram_mb, sum_disk = r
+        if hid is None:
+            unassigned_servers = {
+                "count": int(cnt or 0),
+                "cpus": int(sum_cpu or 0),
+                "ram_gb": round(float(sum_ram_mb or 0) / 1024.0, 2),
+                "disk_gb": int(sum_disk or 0),
+            }
+        else:
+            usage_by_host[int(hid)] = {
+                "vm_count": int(cnt or 0),
+                "used_cpu_cores": int(sum_cpu or 0),
+                "used_ram_gb": round(float(sum_ram_mb or 0) / 1024.0, 2),
+                "used_disk_gb": int(sum_disk or 0),
+            }
+
+    # IP pool counts
+    c.execute("SELECT COUNT(*) FROM ip_pool")
+    total_ips = int((c.fetchone() or [0])[0] or 0)
+    c.execute("SELECT COUNT(*) FROM ip_pool WHERE is_allocated=0 AND COALESCE(ip_status, 'free')='free'")
+    free_ips = int((c.fetchone() or [0])[0] or 0)
+    allocated_ips = max(0, total_ips - free_ips)
+    conn.close()
+
+    hosts_input = []
+    for hr in host_rows:
+        hid = int(hr[0])
+        u = usage_by_host.get(hid, {"vm_count": 0, "used_cpu_cores": 0, "used_ram_gb": 0.0, "used_disk_gb": 0})
+        hosts_input.append({
+            "id": hid,
+            "name": hr[1],
+            "ip": hr[2],
+            "port": hr[3],
+            "default_datastore": hr[4],
+            "total_cpu_cores": int(hr[5] or 0),
+            "total_ram_gb": int(hr[6] or 0),
+            "total_disk_gb": int(hr[7] or 0),
+            "reserved_cpu_cores": int(hr[8] or 0),
+            "reserved_ram_gb": int(hr[9] or 0),
+            "reserved_disk_gb": int(hr[10] or 0),
+            "sales_enabled": bool(hr[11]),
+            **u,
+        })
+
+    snap = esxi_manager.calculate_plan_inventory(
+        hosts=hosts_input,
+        plans=plans,
+        free_ips=free_ips,
+        reserved_ips=reserved_ips,
+        cpu_overcommit=cpu_overcommit,
+        sales_paused=sales_paused,
+    )
+    snap["total_ips"] = total_ips
+    snap["allocated_ips"] = allocated_ips
+    snap["unassigned_servers"] = unassigned_servers
+    snap["enforce_stock"] = enforce_stock
+    snap["show_stock_count"] = show_stock_count
+    return snap
+
+
+def attach_stock_to_plans(plans: list, cap_snap: dict) -> list:
+    """Attaches live stock_count, in_stock, and bottleneck_fa fields to each plan dict."""
+    by_id = cap_snap.get("plans_by_id", {})
+    for p in plans:
+        inv = by_id.get(int(p["id"]), {})
+        p["stock_count"] = int(inv.get("stock_count", 0))
+        p["in_stock"] = bool(inv.get("in_stock", False))
+        p["bottleneck"] = inv.get("bottleneck", "")
+        p["bottleneck_fa"] = inv.get("bottleneck_fa", "")
+        p["max_by_hw"] = int(inv.get("max_by_hw", 0))
+        p["sellable_ips"] = int(inv.get("sellable_ips", 0))
+    return plans
+
+
 
 @app.route("/manifest.json")
 def pwa_manifest():
@@ -2319,7 +2474,16 @@ def landing():
     if request.method == "POST":
         return login()
     plans = get_active_plans()
-    return render_template("landing.html", plans=plans, addon_tariffs=get_effective_addon_tariffs(), logged_in=("user_id" in session), username=session.get("username", ""))
+    cap_snap = get_capacity_snapshot(plans=plans)
+    attach_stock_to_plans(plans, cap_snap)
+    return render_template(
+        "landing.html",
+        plans=plans,
+        capacity_snap=cap_snap,
+        addon_tariffs=get_effective_addon_tariffs(),
+        logged_in=("user_id" in session),
+        username=session.get("username", ""),
+    )
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -2846,6 +3010,8 @@ def dashboard():
     ]
     conn.close()
     plans = get_active_plans()
+    cap_snap = get_capacity_snapshot(plans=plans)
+    attach_stock_to_plans(plans, cap_snap)
     os_templates = get_active_os_templates()
     today_str = datetime.datetime.utcnow().strftime("%Y-%m-%d")
 
@@ -2974,9 +3140,25 @@ def order_vps_page():
         u_row = c.fetchone()
         balance = int(u_row[0] or 0) if u_row else 0
 
+        # Re-check live capacity & IP stock before accepting purchase
+        stock_blocked_msg = None
+        if cap_snap.get("sales_paused"):
+            stock_blocked_msg = "فروش سرور جدید موقتاً توسط مدیریت متوقف شده است. لطفاً ساعاتی دیگر مجدداً تلاش کنید."
+        elif cap_snap.get("enforce_stock"):
+            if billing_type == "test_1h":
+                if not cap_snap["test_1h"]["in_stock"]:
+                    stock_blocked_msg = f"در حال حاضر موجودی سرور تست ۱ ساعته تکمیل است ({cap_snap['test_1h']['bottleneck_fa']})."
+            elif plan_row:
+                p_inv = cap_snap["plans_by_id"].get(int(plan_row[0]))
+                if p_inv is not None and not p_inv["in_stock"]:
+                    stock_blocked_msg = f"موجودی پلن انتخابی در حال حاضر تکمیل شده است ({p_inv['bottleneck_fa']}). لطفاً پلن دیگری انتخاب کنید یا با پشتیبانی تماس بگیرید."
+
         if not plan_row:
             conn.close()
             error_msg = "پلن انتخاب‌شده معتبر نیست."
+        elif stock_blocked_msg:
+            conn.close()
+            error_msg = stock_blocked_msg
         elif len(root_password) < 6:
             conn.close()
             error_msg = "رمز عبور سرور باید حداقل ۶ کاراکتر باشد."
@@ -2989,7 +3171,7 @@ def order_vps_page():
                 if request.form.get("hourly_confirm") != "1":
                     conn.close()
                     error_msg = "برای خرید سرور ساعتی، باید تاییدیه کسر پیش‌پرداخت ۱۲ ساعت + ۱۰ گیگابایت ترافیک و محدودیت حذف ۱۲ ساعته را تیک بزنید."
-                    return render_template("order_vps.html", plans=plans, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg)
+                    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg)
                 _ad_ord = get_effective_addon_tariffs()
                 hr_base = int(round((price_toman / 720.0) * 1.20))
                 gib_10_cost = int(round(10.0 * ((_ad_ord["tb_eff"] / 1000.0) * 1.20)))
@@ -3003,7 +3185,7 @@ def order_vps_page():
                 ok_cpn, final_cpn_amt, disc_cpn_amt, msg_cpn = evaluate_coupon(c, coupon_code, charge_now, "server", consume=(pay_method == "wallet"))
                 if not ok_cpn:
                     conn.close()
-                    return render_template("order_vps.html", plans=plans, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=msg_cpn)
+                    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=msg_cpn)
                 charge_now = final_cpn_amt
                 if disc_cpn_amt > 0:
                     order_label = f"{order_label} [کد تخفیف: {coupon_code}]"
@@ -3017,7 +3199,7 @@ def order_vps_page():
                 if c.rowcount == 0:
                     conn.close()
                     error_msg = f"موجودی کیف پول شما برای شروع ({charge_now:,} تومان) کافی نیست. لطفاً ابتدا کیف پول را شارژ کنید یا روش کارت به کارت را انتخاب نمایید."
-                    return render_template("order_vps.html", plans=plans, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg)
+                    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg)
 
                 _execute_vps_provisioning(c, session["user_id"], session.get("username", "user"), plan_id, clean_name, root_password, os_template_id=os_template_id, billing_type=billing_type)
                 conn.commit()
@@ -3046,7 +3228,7 @@ def order_vps_page():
                     notify_admin_new_receipt(req_id, session.get("username", "user"), title, charge_now, tracking_note, file_or_err)
                     success_msg = f"سفارش {p_name_fa} و فیش واریزی شما (#{req_id}) ثبت شد. به محض تایید ادمین، سرور به صورت خودکار ساخته و در پنل شما فعال می‌شود."
 
-    return render_template("order_vps.html", plans=plans, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg, success_msg=success_msg)
+    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg, success_msg=success_msg)
 
 
 @app.route("/server/<int:server_id>/power/<action>", methods=["POST"])
@@ -6042,6 +6224,108 @@ def delete_esxi_host(host_id):
     conn.commit()
     conn.close()
     return redirect(url_for("esxi_hosts_page"))
+
+
+@app.route("/admin/capacity", methods=["GET", "POST"])
+@perm_required("esxi_hosts")
+def admin_capacity_page():
+    success_msg = None
+    error_msg = None
+    if request.method == "POST":
+        action = (request.form.get("action") or "").strip()
+        if action == "update_policy":
+            set_system_setting("capacity_enforce_stock", "1" if request.form.get("capacity_enforce_stock") == "1" else "0")
+            set_system_setting("capacity_show_stock_count", "1" if request.form.get("capacity_show_stock_count") == "1" else "0")
+            set_system_setting("capacity_sales_paused", "1" if request.form.get("capacity_sales_paused") == "1" else "0")
+            try:
+                res_ips = max(0, int(request.form.get("capacity_reserved_ips", "0") or 0))
+            except ValueError:
+                res_ips = 0
+            try:
+                overcommit = max(0.5, min(8.0, float(request.form.get("capacity_cpu_overcommit", "1.0") or 1.0)))
+            except ValueError:
+                overcommit = 1.0
+            set_system_setting("capacity_reserved_ips", str(res_ips))
+            set_system_setting("capacity_cpu_overcommit", f"{overcommit:.2f}".rstrip("0").rstrip("."))
+            success_msg = "تنظیمات سیاست فروش، رزرو آی‌پی و کنترل موجودی با موفقیت ذخیره شد."
+        elif action == "update_host_capacity":
+            try:
+                host_id = int(request.form.get("host_id", 0) or 0)
+            except ValueError:
+                host_id = 0
+            if host_id > 0:
+                def _nonneg_int(field):
+                    try:
+                        return max(0, int(request.form.get(field, "0") or 0))
+                    except ValueError:
+                        return 0
+
+                t_cpu = _nonneg_int("total_cpu_cores")
+                t_ram = _nonneg_int("total_ram_gb")
+                t_disk = _nonneg_int("total_disk_gb")
+                r_cpu = _nonneg_int("reserved_cpu_cores")
+                r_ram = _nonneg_int("reserved_ram_gb")
+                r_disk = _nonneg_int("reserved_disk_gb")
+                sales_en = 1 if request.form.get("sales_enabled") == "1" else 0
+
+                conn = get_db_connection()
+                c = conn.cursor()
+                c.execute(
+                    """UPDATE esxi_hosts
+                       SET total_cpu_cores=?, total_ram_gb=?, total_disk_gb=?,
+                           reserved_cpu_cores=?, reserved_ram_gb=?, reserved_disk_gb=?,
+                           sales_enabled=?
+                       WHERE id=?""",
+                    (t_cpu, t_ram, t_disk, r_cpu, r_ram, r_disk, sales_en, host_id),
+                )
+                conn.commit()
+                conn.close()
+                success_msg = "ظرفیت سخت‌افزاری و تنظیمات فروش هاست ESXi با موفقیت بروزرسانی شد."
+            else:
+                error_msg = "شناسه هاست معتبر نیست."
+
+    plans = get_active_plans()
+    cap_snap = get_capacity_snapshot(plans=plans)
+    sys_cfg = get_system_settings()
+    return render_template(
+        "admin_capacity.html",
+        cap=cap_snap,
+        sys_cfg=sys_cfg,
+        success_msg=success_msg,
+        error_msg=error_msg,
+    )
+
+
+@app.route("/admin/capacity/detect/<int:host_id>", methods=["POST"])
+@perm_required("esxi_hosts")
+def detect_esxi_host_capacity(host_id):
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT ip, port, username, password, default_datastore FROM esxi_hosts WHERE id=?", (host_id,))
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"success": False, "message": "هاست یافت نشد."}), 404
+    ip, port, username, password, datastore = row
+    ok, data = esxi_manager.get_esxi_host_capacity(ip, int(port or 22), username, password, datastore=datastore or "datastore1")
+    if not ok:
+        conn.close()
+        return jsonify({"success": False, "message": data.get("error", "خطا در خواندن منابع ESXi")})
+
+    t_cpu = int(data.get("total_cpu_cores") or 0)
+    t_ram = int(data.get("total_ram_gb") or 0)
+    t_disk = int(data.get("total_disk_gb") or 0)
+    c.execute(
+        "UPDATE esxi_hosts SET total_cpu_cores=?, total_ram_gb=?, total_disk_gb=? WHERE id=?",
+        (t_cpu, t_ram, t_disk, host_id),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({
+        "success": True,
+        "message": f"منابع با موفقیت خوانده و ذخیره شد: {t_cpu} هسته CPU، {t_ram} GB رم، {t_disk} GB دیسک",
+        "data": data,
+    })
 
 
 # --- Automatic VM Creation on ESXi with IP Pool & Cloud-Init ---

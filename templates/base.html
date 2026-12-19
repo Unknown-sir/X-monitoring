@@ -121,6 +121,13 @@
             {% endif %}
 
             {% if has_perm('esxi_hosts') %}
+            <a href="{{ url_for('admin_capacity_page') }}" class="xm-nav-item {% if request.endpoint == 'admin_capacity_page' %}active{% endif %}">
+                <i class="fas fa-gauge-high text-warning"></i>
+                <span>ظرفیت و موجودی فروش</span>
+            </a>
+            {% endif %}
+
+            {% if has_perm('esxi_hosts') %}
             <a href="{{ url_for('os_templates_page') }}" class="xm-nav-item {% if request.endpoint == 'os_templates_page' %}active{% endif %}">
                 <i class="fas fa-compact-disc text-primary"></i>
                 <span>سیستم‌عامل‌ها (OS Templates)</span>

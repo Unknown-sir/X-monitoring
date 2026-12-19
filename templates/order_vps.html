@@ -36,15 +36,23 @@
 <div class="alert alert-success"><i class="fas fa-check-circle me-1"></i> {{ success_msg }}</div>
 {% endif %}
 
+{% if capacity_snap and capacity_snap.sales_paused %}
+<div class="alert alert-warning d-flex align-items-center gap-2">
+    <i class="fas fa-pause-circle fs-5"></i>
+    <div>فروش سرور جدید موقتاً توسط مدیریت متوقف شده است. لطفاً ساعاتی دیگر مجدداً بررسی کنید.</div>
+</div>
+{% endif %}
+
 <form method="POST" action="{{ url_for('order_vps_page', mode=store_mode) }}" enctype="multipart/form-data">
     <!-- Plan Cards -->
     <div class="row g-3 mb-4 anim-fade-up delay-1">
         {% for plan in plans %}
+        {% set is_oos = (capacity_snap and capacity_snap.enforce_stock and (plan.stock_count|default(1) <= 0)) %}
         <div class="col-12 col-md-6 col-xl-3">
-            <label class="cc-plan-card {% if plan.code == selected_code %}popular{% endif %}" style="cursor: pointer;">
+            <label class="cc-plan-card {% if plan.code == selected_code and not is_oos %}popular{% endif %} {% if is_oos %}opacity-50{% endif %}" style="cursor: {% if is_oos %}not-allowed{% else %}pointer{% endif %};">
                 <div class="d-flex justify-content-between align-items-center mb-2">
                     <span class="badge {% if plan.code == selected_code %}bg-purple{% else %}bg-primary-subtle{% endif %}">{{ plan.badge or plan.name_en }}</span>
-                    <input type="radio" name="plan_id" value="{{ plan.id }}" {% if plan.code == selected_code or loop.first %}checked{% endif %} style="accent-color: #8B5CF6; transform: scale(1.2);">
+                    <input type="radio" name="plan_id" value="{{ plan.id }}" {% if is_oos %}disabled{% elif plan.code == selected_code or loop.first %}checked{% endif %} style="accent-color: #8B5CF6; transform: scale(1.2);">
                 </div>
                 <h3 class="fw-bold mb-1" style="font-size: 1.15rem;">{{ plan.name_fa }}</h3>
 
@@ -77,6 +85,22 @@
                     <li><span class="text-muted">SSD</span><strong class="font-mono">{{ plan.disk_gb }} GB</strong></li>
                     <li><span class="text-muted">ترافیک</span><strong class="font-mono text-gold">{{ plan.traffic_gib|int }} GiB</strong></li>
                 </ul>
+                {% if capacity_snap %}
+                <div class="mt-2 pt-2 border-top border-secondary border-opacity-25 d-flex justify-content-between align-items-center small">
+                    <span class="text-muted">وضعیت موجودی:</span>
+                    {% if plan.stock_count > 0 %}
+                        {% if capacity_snap.show_stock_count %}
+                        <span class="badge {% if plan.stock_count <= 3 %}bg-warning-subtle text-warning{% else %}bg-success-subtle text-success{% endif %} font-mono">
+                            موجود ({{ plan.stock_count }} عدد)
+                        </span>
+                        {% else %}
+                        <span class="badge bg-success-subtle text-success">موجود</span>
+                        {% endif %}
+                    {% else %}
+                    <span class="badge bg-danger-subtle text-danger">ناموجود</span>
+                    {% endif %}
+                </div>
+                {% endif %}
             </label>
         </div>
         {% endfor %}
@@ -92,9 +116,22 @@
                     مشخصات ثابت سرور تست: <strong class="font-mono">1 Core CPU / 2 GB RAM / 20 GB SSD / 50 GiB</strong> • مدت زمان: <strong>دقیقاً ۱ ساعت</strong> از زمان تحویل (پس از ۱ ساعت خودکار خاموش و حذف می‌شود).
                 </div>
             </div>
-            <button type="button" class="btn btn-sm btn-outline-warning rounded-pill px-3" onclick="selectTest1hMode()">
-                <i class="fas fa-bolt"></i> انتخاب سرور تست ۱ ساعته
-            </button>
+            <div class="d-flex align-items-center gap-2">
+                {% if capacity_snap %}
+                    {% if capacity_snap.test_1h.stock_count > 0 %}
+                        {% if capacity_snap.show_stock_count %}
+                        <span class="badge bg-success-subtle text-success font-mono">موجودی: {{ capacity_snap.test_1h.stock_count }} عدد</span>
+                        {% else %}
+                        <span class="badge bg-success-subtle text-success">موجود</span>
+                        {% endif %}
+                    {% else %}
+                    <span class="badge bg-danger-subtle text-danger">ناموجود</span>
+                    {% endif %}
+                {% endif %}
+                <button type="button" class="btn btn-sm btn-outline-warning rounded-pill px-3" onclick="selectTest1hMode()" {% if capacity_snap and capacity_snap.enforce_stock and capacity_snap.test_1h.stock_count <= 0 %}disabled{% endif %}>
+                    <i class="fas fa-bolt"></i> انتخاب سرور تست ۱ ساعته
+                </button>
+            </div>
         </div>
     </div>
     {% endif %}

@@ -60,7 +60,7 @@
           "name": "{{ plan.name_fa }} ({{ plan.cpus }} Core / {{ plan.ram_gb }}GB RAM / {{ plan.disk_gb }}GB SSD)",
           "priceCurrency": "IRR",
           "price": "{{ (plan.effective_price * 10)|int }}",
-          "availability": "https://schema.org/InStock",
+          "availability": "https://schema.org/{% if plan.stock_count|default(1) > 0 %}InStock{% else %}OutOfStock{% endif %}",
           "url": "https://cloud.ironcore.ir/#plans"
         }{% if not loop.last %},{% endif %}
         {% endfor %}
@@ -287,10 +287,31 @@
                             <li><span class="text-muted">پورت شبکه</span><strong class="font-mono text-info">10 Gbps</strong></li>
                         </ul>
 
+                        {% if capacity_snap %}
+                        <div class="d-flex justify-content-between align-items-center small mb-2 px-1">
+                            <span class="text-muted">موجودی فعلی:</span>
+                            {% if plan.stock_count > 0 %}
+                                {% if capacity_snap.show_stock_count %}
+                                <span class="badge {% if plan.stock_count <= 3 %}bg-warning-subtle text-warning{% else %}bg-success-subtle text-success{% endif %} font-mono">{{ plan.stock_count }} عدد</span>
+                                {% else %}
+                                <span class="badge bg-success-subtle text-success">موجود</span>
+                                {% endif %}
+                            {% else %}
+                            <span class="badge bg-danger-subtle text-danger">ناموجود</span>
+                            {% endif %}
+                        </div>
+                        {% endif %}
+                        {% if capacity_snap and capacity_snap.enforce_stock and plan.stock_count <= 0 %}
+                        <button type="button" class="btn btn-outline-secondary w-100 mt-auto rounded-pill py-2" disabled>
+                            <i class="fas fa-ban"></i>
+                            <span>تکمیل ظرفیت</span>
+                        </button>
+                        {% else %}
                         <a href="{{ url_for('order_vps_page', plan=plan.code) }}" class="btn {% if plan.code == 'gold' %}btn-primary{% else %}btn-outline-primary{% endif %} w-100 mt-auto rounded-pill py-2">
                             <i class="fas fa-cart-shopping"></i>
                             <span>سفارش فوری</span>
                         </a>
+                        {% endif %}
                     </article>
                 </div>
                 {% endfor %}
@@ -404,10 +425,31 @@
                             <li><span class="text-muted">هارد SSD</span><strong class="font-mono">{{ plan.disk_gb }} GB</strong></li>
                             <li><span class="text-muted">پورت شبکه</span><strong class="font-mono text-info">10 Gbps</strong></li>
                         </ul>
+                        {% if capacity_snap %}
+                        <div class="d-flex justify-content-between align-items-center small mb-2 px-1">
+                            <span class="text-muted">موجودی فعلی:</span>
+                            {% if plan.stock_count > 0 %}
+                                {% if capacity_snap.show_stock_count %}
+                                <span class="badge {% if plan.stock_count <= 3 %}bg-warning-subtle text-warning{% else %}bg-success-subtle text-success{% endif %} font-mono">{{ plan.stock_count }} عدد</span>
+                                {% else %}
+                                <span class="badge bg-success-subtle text-success">موجود</span>
+                                {% endif %}
+                            {% else %}
+                            <span class="badge bg-danger-subtle text-danger">ناموجود</span>
+                            {% endif %}
+                        </div>
+                        {% endif %}
+                        {% if capacity_snap and capacity_snap.enforce_stock and plan.stock_count <= 0 %}
+                        <button type="button" class="btn btn-outline-secondary w-100 mt-auto rounded-pill" disabled>
+                            <i class="fas fa-ban"></i>
+                            <span>تکمیل ظرفیت</span>
+                        </button>
+                        {% else %}
                         <a href="{{ url_for('order_vps_page', plan=plan.code, mode='hourly') if logged_in else url_for('register') }}" class="btn w-100 mt-auto rounded-pill btn-outline-info">
                             <i class="fas fa-clock"></i>
                             <span>سفارش ساعتی</span>
                         </a>
+                        {% endif %}
                     </div>
                 </div>
                 {% endfor %}

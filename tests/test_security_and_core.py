@@ -381,5 +381,85 @@ class TestVmPowerOnAndExtraIp(unittest.TestCase):
         self.assertTrue(any("ip addr replace 198.51.100.20/25 dev ens192" in c for c in executed_cmds))
 
 
+
+class TestCapacityAndIpPriorityInventory(unittest.TestCase):
+    """Verify ESXi remaining resource subtraction and IP-priority sellable stock calculation."""
+
+    def setUp(self):
+        _ensure_paramiko_stub()
+        import esxi_manager
+
+        self.esxi_manager = importlib.reload(esxi_manager)
+
+    def test_ip_priority_caps_stock_when_hardware_allows_more(self):
+        # User's exact scenario: remaining HW allows 16 servers, but only 8 free IPs exist -> stock MUST be 8.
+        hosts = [{
+            "id": 1,
+            "name": "Node-1",
+            "total_cpu_cores": 40,
+            "total_ram_gb": 80,
+            "total_disk_gb": 800,
+            "reserved_cpu_cores": 0,
+            "reserved_ram_gb": 0,
+            "reserved_disk_gb": 0,
+            "used_cpu_cores": 8,    # remaining: 32 cores -> 16 servers of 2C
+            "used_ram_gb": 16.0,    # remaining: 64 GB -> 16 servers of 4GB
+            "used_disk_gb": 160,    # remaining: 640 GB -> 16 servers of 40GB
+            "vm_count": 4,
+            "sales_enabled": True,
+        }]
+        plans = [{"id": 10, "code": "silver", "name_fa": "نقره‌ای", "cpus": 2, "ram_gb": 4, "disk_gb": 40}]
+        snap = self.esxi_manager.calculate_plan_inventory(hosts=hosts, plans=plans, free_ips=8, reserved_ips=0)
+
+        p_inv = snap["plans_by_id"][10]
+        self.assertEqual(p_inv["max_by_hw"], 16)
+        self.assertEqual(p_inv["sellable_ips"], 8)
+        self.assertEqual(p_inv["stock_count"], 8)
+        self.assertEqual(p_inv["bottleneck"], "ip")
+        self.assertTrue(p_inv["in_stock"])
+
+    def test_hardware_bottleneck_caps_stock_when_ips_are_plenty(self):
+        # Plenty of IPs (20), but RAM only allows 3 servers of 8GB -> stock MUST be 3 (bottleneck: ram).
+        hosts = [{
+            "id": 1,
+            "name": "Node-1",
+            "total_cpu_cores": 64,
+            "total_ram_gb": 64,
+            "total_disk_gb": 2000,
+            "reserved_cpu_cores": 4,
+            "reserved_ram_gb": 8,
+            "reserved_disk_gb": 100,
+            "used_cpu_cores": 12,   # remaining: 48 cores -> 12 servers
+            "used_ram_gb": 30.0,    # remaining: 26 GB -> 3 servers of 8GB
+            "used_disk_gb": 400,    # remaining: 1500 GB -> 18 servers
+            "vm_count": 6,
+            "sales_enabled": True,
+        }]
+        plans = [{"id": 20, "code": "gold", "name_fa": "طلایی", "cpus": 4, "ram_gb": 8, "disk_gb": 80}]
+        snap = self.esxi_manager.calculate_plan_inventory(hosts=hosts, plans=plans, free_ips=20, reserved_ips=2)
+
+        p_inv = snap["plans_by_id"][20]
+        self.assertEqual(p_inv["sellable_ips"], 18)
+        self.assertEqual(p_inv["max_by_ram"], 3)
+        self.assertEqual(p_inv["max_by_hw"], 3)
+        self.assertEqual(p_inv["stock_count"], 3)
+        self.assertEqual(p_inv["bottleneck"], "ram")
+
+    def test_sales_paused_and_best_host_selection(self):
+        hosts = [
+            {"id": 1, "name": "Full-Node", "total_cpu_cores": 16, "total_ram_gb": 32, "total_disk_gb": 500,
+             "used_cpu_cores": 16, "used_ram_gb": 32, "used_disk_gb": 400, "sales_enabled": True},
+            {"id": 2, "name": "Free-Node", "total_cpu_cores": 32, "total_ram_gb": 64, "total_disk_gb": 1000,
+             "used_cpu_cores": 4, "used_ram_gb": 8, "used_disk_gb": 100, "sales_enabled": True},
+        ]
+        plans = [{"id": 1, "code": "bronze", "name_fa": "برنزی", "cpus": 2, "ram_gb": 4, "disk_gb": 40}]
+        snap_active = self.esxi_manager.calculate_plan_inventory(hosts=hosts, plans=plans, free_ips=10)
+        best_id = self.esxi_manager.select_best_host_for_spec(snap_active["hosts"], 2, 4, 40)
+        self.assertEqual(best_id, 2)
+
+        snap_paused = self.esxi_manager.calculate_plan_inventory(hosts=hosts, plans=plans, free_ips=10, sales_paused=True)
+        self.assertEqual(snap_paused["plans_by_id"][1]["stock_count"], 0)
+        self.assertFalse(snap_paused["plans_by_id"][1]["in_stock"])
+
 if __name__ == "__main__":
     unittest.main()
