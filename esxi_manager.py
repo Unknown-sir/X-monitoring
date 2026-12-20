@@ -200,7 +200,7 @@ def _connect_keyboard_interactive(
         server_key = transport.get_remote_server_key()
         host_entry = f"[{host}]:{port}" if port != 22 else host
         matched = False
-        for hk in (ssh.get_host_keys(), ssh.get_system_host_keys()):
+        for hk in (ssh.get_host_keys(), getattr(ssh, '_system_host_keys', None)):
             if hk is None:
                 continue
             entry = hk.lookup(host_entry) or (hk.lookup(host) if port == 22 else None)

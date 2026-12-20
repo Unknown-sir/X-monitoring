@@ -278,6 +278,10 @@ class TestSshHardeningAndRedaction(unittest.TestCase):
         m_tofu.assert_called_once()
         m_kbd.assert_called_once()
 
+    def test_no_invalid_paramiko_get_system_host_keys_call(self):
+        src = (REPO_ROOT / "esxi_manager.py").read_text(encoding="utf-8")
+        self.assertNotIn("get_system_host_keys(", src)
+
 
 class TestHypervisorAdapter(unittest.TestCase):
     """Priority 3: Verify HypervisorAdapter factory, ESXi delegation, and Proxmox VE contract."""
