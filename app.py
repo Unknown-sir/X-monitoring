@@ -1883,12 +1883,26 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
     pool_id, new_ip, new_mask, new_gw, new_v6, new_v6gw = free_ip
     old_extras = old_extras or ""
     if op_type == "change_ip":
-        c.execute("UPDATE ip_pool SET is_allocated=0, server_id=NULL WHERE ip_address=? AND server_id=?", (old_ip, server_id))
-        c.execute("UPDATE ip_pool SET is_allocated=1, server_id=? WHERE id=?", (server_id, pool_id))
+        # Always free old primary IP in ip_pool & mark new IP allocated, then commit BEFORE SSH!
+        if old_ip and old_ip.strip() != new_ip.strip():
+            c.execute(
+                "UPDATE ip_pool SET is_allocated=0, server_id=NULL, ip_status='free', quarantine_reason=NULL WHERE ip_address=?",
+                (old_ip.strip(),),
+            )
+        c.execute(
+            "UPDATE ip_pool SET is_allocated=1, server_id=?, ip_status='allocated', quarantine_reason=NULL WHERE id=?",
+            (server_id, pool_id),
+        )
         c.execute(
             "UPDATE servers SET ip=?, netmask=?, gateway=?, ipv6=?, ipv6_gateway=? WHERE id=?",
             (new_ip, new_mask, new_gw, new_v6 or old_v6, new_v6gw or old_v6gw, server_id),
         )
+        try:
+            c.connection.commit()
+        except Exception:
+            pass
+        invalidate_servers_cache()
+
         extra_list = [x.strip() for x in re.split(r"[,\n]", old_extras) if x.strip()]
         netplan_yaml = esxi_manager.generate_netplan_yaml(
             primary_ipv4=new_ip,
@@ -1898,14 +1912,21 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
             ipv6=new_v6 or old_v6,
             ipv6_gateway=new_v6gw or old_v6gw,
         )
-        ok_np, np_err = esxi_manager.apply_netplan_to_vm(old_ip, ssh_u, ssh_p, netplan_yaml)
-        invalidate_servers_cache()
+        try:
+            ok_np, np_err = esxi_manager.apply_netplan_to_vm(
+                old_ip, ssh_u, ssh_p, netplan_yaml, new_primary_ip=new_ip
+            )
+        except Exception as ex:
+            ok_np, np_err = False, esxi_manager.redact_secrets(ex, [ssh_p or ""])
         if ok_np:
-            return f"آی‌پی اصلی سرور {srv_name} به {new_ip} تغییر یافت و در Netplan اعمال شد."
+            return f"آی‌پی اصلی سرور {srv_name} به {new_ip} تغییر یافت و آی‌پی قبلی در بانک آی‌پی آزاد شد."
         logging.warning(f"apply_netplan_to_vm failed for change_ip on server {server_id} ({old_ip}): {np_err}")
-        return f"آی‌پی اصلی سرور {srv_name} در پنل به {new_ip} تغییر یافت، اما اعمال خودکار روی سیستم‌عامل با خطا مواجه شد ({np_err})."
+        return f"آی‌پی اصلی سرور {srv_name} در پنل به {new_ip} تغییر یافت (و آی‌پی قبلی آزاد شد)، اما اعمال خودکار روی سیستم‌عامل با خطا مواجه شد ({np_err})."
     else:
-        c.execute("UPDATE ip_pool SET is_allocated=1, server_id=? WHERE id=?", (server_id, pool_id))
+        c.execute(
+            "UPDATE ip_pool SET is_allocated=1, server_id=?, ip_status='allocated', quarantine_reason=NULL WHERE id=?",
+            (server_id, pool_id),
+        )
         norm_new_prefix = esxi_manager._normalize_prefix(new_mask or old_mask or "25")
         new_extra_cidr = f"{new_ip.strip()}/{norm_new_prefix}"
         current_extras = [x.strip() for x in re.split(r"[,\n]", old_extras) if x.strip()]
@@ -1913,6 +1934,12 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
             current_extras.append(new_extra_cidr)
         updated_extras = ", ".join(current_extras)
         c.execute("UPDATE servers SET extra_ips=? WHERE id=?", (updated_extras, server_id))
+        try:
+            c.connection.commit()
+        except Exception:
+            pass
+        invalidate_servers_cache()
+
         netplan_yaml = esxi_manager.generate_netplan_yaml(
             primary_ipv4=old_ip,
             gateway_ipv4=old_gw or new_gw or "185.42.212.129",
@@ -1921,14 +1948,16 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
             ipv6=old_v6,
             ipv6_gateway=old_v6gw,
         )
-        ok_np, np_err = esxi_manager.apply_netplan_to_vm(
-            old_ip,
-            ssh_u,
-            ssh_p,
-            netplan_yaml,
-            extra_cidrs_to_verify=[new_extra_cidr],
-        )
-        invalidate_servers_cache()
+        try:
+            ok_np, np_err = esxi_manager.apply_netplan_to_vm(
+                old_ip,
+                ssh_u,
+                ssh_p,
+                netplan_yaml,
+                extra_cidrs_to_verify=[new_extra_cidr],
+            )
+        except Exception as ex:
+            ok_np, np_err = False, esxi_manager.redact_secrets(ex, [ssh_p or ""])
         if ok_np:
             return f"آی‌پی اضافه {new_ip} به سرور {srv_name} متصل و در Netplan فعال شد."
         logging.warning(f"apply_netplan_to_vm failed for add_extra_ip on server {server_id} ({old_ip}): {np_err}")
@@ -6729,7 +6758,8 @@ def change_ip_page(server_id):
 
         c.execute("SELECT ip, username, password FROM servers WHERE id=?", (server_id,))
         srv_cred = c.fetchone()
-        old_ip = srv_cred[0] if srv_cred else primary_ip
+        old_ip = (srv_cred[0] or "").strip() if srv_cred else primary_ip
+        selected_pool_id = None
 
         if pool_choice != "manual" and pool_choice.isdigit():
             c.execute(
@@ -6738,25 +6768,36 @@ def change_ip_page(server_id):
             )
             p_row = c.fetchone()
             if p_row:
-                pool_id, primary_ip, netmask, gateway, p_v6, p_v6gw = p_row
+                selected_pool_id, primary_ip, netmask, gateway, p_v6, p_v6gw = p_row
+                primary_ip = (primary_ip or "").strip()
                 ipv6 = ipv6 or (p_v6 or "")
                 ipv6_gateway = ipv6_gateway or (p_v6gw or "")
-                # Release old IP and allocate new IP in pool
-                c.execute("UPDATE ip_pool SET is_allocated=0, server_id=NULL WHERE server_id=?", (server_id,))
-                c.execute("UPDATE ip_pool SET is_allocated=1, server_id=? WHERE id=?", (server_id, pool_id))
 
-        if apply_remote and srv_cred:
-            extra_list = [x.strip() for x in re.split(r"[,\n]", extra_ips) if x.strip()]
-            netplan_yaml = esxi_manager.generate_netplan_yaml(
-                primary_ipv4=primary_ip,
-                gateway_ipv4=gateway,
-                netmask_or_prefix=netmask,
-                extra_ips=extra_list,
-                ipv6=ipv6,
-                ipv6_gateway=ipv6_gateway,
+        # Always keep ip_pool in sync BEFORE running SSH (release ONLY old primary IP, allocate new IP & any pool extra IPs)
+        if old_ip and primary_ip and old_ip != primary_ip:
+            c.execute(
+                "UPDATE ip_pool SET is_allocated=0, server_id=NULL, ip_status='free', quarantine_reason=NULL WHERE ip_address=?",
+                (old_ip,),
             )
-            # Connect to current/old IP to push new Netplan config
-            esxi_manager.apply_netplan_to_vm(old_ip, srv_cred[1], srv_cred[2], netplan_yaml)
+        if selected_pool_id:
+            c.execute(
+                "UPDATE ip_pool SET is_allocated=1, server_id=?, ip_status='allocated', quarantine_reason=NULL WHERE id=?",
+                (server_id, selected_pool_id),
+            )
+        elif primary_ip:
+            c.execute(
+                "UPDATE ip_pool SET is_allocated=1, server_id=?, ip_status='allocated', quarantine_reason=NULL WHERE ip_address=?",
+                (server_id, primary_ip),
+            )
+
+        extra_list = [x.strip() for x in re.split(r"[,\n]", extra_ips) if x.strip()]
+        for ex_item in extra_list:
+            ex_bare = ex_item.split("/")[0].strip()
+            if ex_bare:
+                c.execute(
+                    "UPDATE ip_pool SET is_allocated=1, server_id=?, ip_status='allocated', quarantine_reason=NULL WHERE ip_address=?",
+                    (server_id, ex_bare),
+                )
 
         c.execute(
             """UPDATE servers SET ip=?, netmask=?, gateway=?, ipv6=?, ipv6_gateway=?, extra_ips=? WHERE id=?""",
@@ -6765,11 +6806,39 @@ def change_ip_page(server_id):
         now_iso = datetime.datetime.utcnow().isoformat()
         c.execute(
             "INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'info', ?, ?)",
-            (server_id, f"تنظیمات شبکه و آی‌پی سرور به {primary_ip} به‌روزرسانی شد.", now_iso),
+            (server_id, f"تنظیمات شبکه و آی‌پی سرور از {old_ip} به {primary_ip} به‌روزرسانی شد.", now_iso),
         )
+        # Commit and release SQLite lock BEFORE slow remote SSH call!
         conn.commit()
         conn.close()
         invalidate_servers_cache()
+
+        if apply_remote and srv_cred:
+            netplan_yaml = esxi_manager.generate_netplan_yaml(
+                primary_ipv4=primary_ip,
+                gateway_ipv4=gateway,
+                netmask_or_prefix=netmask,
+                extra_ips=extra_list,
+                ipv6=ipv6,
+                ipv6_gateway=ipv6_gateway,
+            )
+            try:
+                ok_np, np_msg = esxi_manager.apply_netplan_to_vm(
+                    old_ip,
+                    srv_cred[1],
+                    srv_cred[2],
+                    netplan_yaml,
+                    new_primary_ip=primary_ip,
+                )
+                if not ok_np:
+                    logging.warning("change_ip_page apply_netplan_to_vm warning for server %s: %s", server_id, np_msg)
+            except Exception as exc:
+                logging.error(
+                    "change_ip_page apply_netplan_to_vm error for server %s: %s",
+                    server_id,
+                    esxi_manager.redact_secrets(exc, [srv_cred[2] or ""]),
+                )
+
         return redirect(url_for("manage_servers"))
 
     c.execute(

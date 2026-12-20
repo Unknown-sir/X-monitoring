@@ -380,6 +380,39 @@ class TestVmPowerOnAndExtraIp(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertTrue(any("ip addr replace 198.51.100.20/25 dev ens192" in c for c in executed_cmds))
 
+    def test_apply_netplan_primary_ip_change_runs_detached_without_hanging(self):
+        netplan = self.esxi_manager.generate_netplan_yaml(
+            primary_ipv4="198.51.100.20",
+            gateway_ipv4="198.51.100.1",
+            netmask_or_prefix="25",
+        )
+        mock_ssh = mock.MagicMock()
+        mock_sftp = mock.MagicMock()
+        mock_ssh.open_sftp.return_value = mock_sftp
+        executed_cmds = []
+
+        def fake_exec_wait(ssh, cmd, timeout=30):
+            executed_cmds.append(cmd)
+            if "route show to default" in cmd:
+                return 0, "ens160", ""
+            return 0, "", ""
+
+        with mock.patch.object(self.esxi_manager, "get_ssh_client", return_value=mock_ssh):
+            with mock.patch.object(self.esxi_manager, "_exec_wait", side_effect=fake_exec_wait):
+                with mock.patch.object(self.esxi_manager.time, "sleep", return_value=None):
+                    with mock.patch.object(self.esxi_manager.socket, "create_connection", return_value=mock.MagicMock()):
+                        ok, msg = self.esxi_manager.apply_netplan_to_vm(
+                            "198.51.100.10",
+                            "root",
+                            "pw",
+                            netplan,
+                            new_primary_ip="198.51.100.20",
+                        )
+
+        self.assertTrue(ok, msg)
+        self.assertTrue(any("nohup" in c and "netplan apply" in c for c in executed_cmds))
+        self.assertFalse(any("ip -4 addr show" in c for c in executed_cmds))
+
 
 
 class TestCapacityAndIpPriorityInventory(unittest.TestCase):

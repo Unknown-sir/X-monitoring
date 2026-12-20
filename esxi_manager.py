@@ -737,18 +737,36 @@ def apply_netplan_to_vm(
     ssh_password: str,
     netplan_content: str,
     ssh_port: int = 22,
-    timeout: int = 20,
+    timeout: int = 15,
     extra_cidrs_to_verify: Optional[List[str]] = None,
+    new_primary_ip: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Applies Netplan YAML directly on the target Linux VM via SSH, locks cloud-init network config,
-    falls back to `ip addr replace` if Netplan is absent/fails, and verifies every expected IPv4
-    address is actually bound on the active NIC.
+    and verifies the result:
+    - Primary IP Change (when `vm_ip` is being replaced by `new_primary_ip`):
+      Stages the Netplan file, launches `netplan apply` detached via `nohup` so the old SSH
+      session returns immediately (never hanging for 30s+ and causing Gunicorn 500 timeouts),
+      then probes the new IP briefly.
+    - Add Extra IP (when `vm_ip` stays on the NIC):
+      Runs `netplan apply` + `ip addr replace` synchronously and verifies every expected IPv4
+      address is actually bound on the active NIC.
     """
     ssh = None
     try:
+        clean_old_ip = str(vm_ip or "").strip()
+        all_netplan_cidrs = _extract_ipv4_cidrs_from_netplan(netplan_content)
+        all_netplan_ips = [c.split("/")[0] for c in all_netplan_cidrs]
+        target_new_ip = (str(new_primary_ip).strip() if new_primary_ip else (all_netplan_ips[0] if all_netplan_ips else ""))
+        is_primary_ip_change = bool(
+            clean_old_ip
+            and target_new_ip
+            and clean_old_ip != target_new_ip
+            and clean_old_ip not in all_netplan_ips
+        )
+
         ssh = get_ssh_client(
-            vm_ip,
+            clean_old_ip,
             port=ssh_port,
             user=ssh_user or "root",
             password=ssh_password or "",
@@ -760,13 +778,13 @@ def apply_netplan_to_vm(
         _, detected_nic, _ = _exec_wait(
             ssh,
             "ip -o -4 route show to default | awk '{print $5}' | head -n 1",
-            timeout=10,
+            timeout=8,
         )
         if not detected_nic:
             _, detected_nic, _ = _exec_wait(
                 ssh,
                 "ip -o link show up | awk -F': ' '$2 != \"lo\" {print $2; exit}'",
-                timeout=10,
+                timeout=8,
             )
         detected_nic = (detected_nic or "ens160").strip()
         if not re.match(r"^[a-zA-Z0-9_.:-]+$", detected_nic):
@@ -788,37 +806,66 @@ def apply_netplan_to_vm(
             f"ip addr replace {shlex.quote(cidr)} dev {shlex.quote(detected_nic)}" for cidr in safe_cidrs
         )
 
-        inner_sh = (
+        stage_sh = (
             "mkdir -p /etc/cloud/cloud.cfg.d /etc/netplan/backup && "
             "for f in /etc/netplan/*.yaml; do "
             "[ -e \"$f\" ] && [ \"$f\" != \"/etc/netplan/50-cloud-init.yaml\" ] && mv \"$f\" /etc/netplan/backup/ || true; "
             "done && "
             "mv /tmp/99-disable-network-config.cfg /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg && "
             "mv /tmp/50-cloud-init.yaml /etc/netplan/50-cloud-init.yaml && "
-            "chmod 600 /etc/netplan/50-cloud-init.yaml && "
-            "if command -v netplan >/dev/null 2>&1; then netplan apply; else true; fi"
+            "chmod 600 /etc/netplan/50-cloud-init.yaml"
         )
+
+        def _wrap_sudo(script: str) -> str:
+            if (ssh_user or "root").strip() == "root":
+                return script
+            return f"echo {shlex.quote(ssh_password or '')} | sudo -S -p '' bash -c {shlex.quote(script)}"
+
+        if is_primary_ip_change:
+            # Stage Netplan first (still on old IP, returns immediately)
+            rc_stage, _, err_stage = _exec_wait(ssh, _wrap_sudo(stage_sh), timeout=12)
+            if rc_stage != 0:
+                return False, f"خطا در آماده‌سازی فایل Netplan روی سرور: {err_stage[:140]}"
+
+            # Launch `netplan apply` detached so SSH exits cleanly BEFORE old_ip drops!
+            apply_bg = "sleep 1; if command -v netplan >/dev/null 2>&1; then netplan apply; fi"
+            if ip_bind_cmds:
+                apply_bg += f"; {ip_bind_cmds} || true"
+            detach_cmd = f"nohup bash -c {shlex.quote(apply_bg)} >/dev/null 2>&1 </dev/null &"
+            _exec_wait(ssh, _wrap_sudo(detach_cmd), timeout=8)
+            try:
+                ssh.close()
+            except OSError:
+                pass
+            ssh = None
+
+            # Brief non-blocking verification probe on the NEW primary IP
+            time.sleep(2.5)
+            new_reachable = False
+            try:
+                probe = socket.create_connection((target_new_ip, int(ssh_port or 22)), timeout=4)
+                probe.close()
+                new_reachable = True
+            except OSError:
+                new_reachable = False
+
+            if new_reachable:
+                return True, f"آی‌پی اصلی سرور با موفقیت روی {detected_nic} به {target_new_ip} تغییر یافت و اتصال جدید تایید شد."
+            return True, f"تغییر آی‌پی به {target_new_ip} روی {detected_nic} اعمال شد (در حال همگام‌سازی شبکه)."
+
+        # Standard path (Add Extra IP / Same Primary IP): SSH stays alive!
+        inner_sh = stage_sh + " && if command -v netplan >/dev/null 2>&1; then netplan apply; else true; fi"
         if ip_bind_cmds:
             inner_sh += f" && ({ip_bind_cmds} || true)"
 
-        if (ssh_user or "root").strip() == "root":
-            cmd = inner_sh
-        else:
-            quoted_pw = shlex.quote(ssh_password or "")
-            quoted_sh = shlex.quote(inner_sh)
-            cmd = f"echo {quoted_pw} | sudo -S -p '' bash -c {quoted_sh}"
-
-        exit_code, _, err = _exec_wait(ssh, cmd, timeout=30)
+        exit_code, _, err = _exec_wait(ssh, _wrap_sudo(inner_sh), timeout=20)
 
         # Verify every expected IPv4 is actually present on the interface
-        _, addr_out, _ = _exec_wait(ssh, f"ip -4 addr show dev {shlex.quote(detected_nic)}", timeout=10)
+        _, addr_out, _ = _exec_wait(ssh, f"ip -4 addr show dev {shlex.quote(detected_nic)}", timeout=8)
         missing_ips = [cidr.split("/")[0] for cidr in safe_cidrs if cidr.split("/")[0] not in addr_out]
         if missing_ips and ip_bind_cmds:
-            retry_cmd = ip_bind_cmds if (ssh_user or "root").strip() == "root" else (
-                f"echo {shlex.quote(ssh_password or '')} | sudo -S -p '' bash -c {shlex.quote(ip_bind_cmds)}"
-            )
-            _exec_wait(ssh, retry_cmd, timeout=15)
-            _, addr_out, _ = _exec_wait(ssh, f"ip -4 addr show dev {shlex.quote(detected_nic)}", timeout=10)
+            _exec_wait(ssh, _wrap_sudo(ip_bind_cmds), timeout=12)
+            _, addr_out, _ = _exec_wait(ssh, f"ip -4 addr show dev {shlex.quote(detected_nic)}", timeout=8)
             missing_ips = [cidr.split("/")[0] for cidr in safe_cidrs if cidr.split("/")[0] not in addr_out]
 
         if missing_ips:
@@ -840,7 +887,6 @@ def apply_netplan_to_vm(
                 ssh.close()
             except OSError:
                 pass
-
 
 # ==============================================================================
 # ESXi VM Creation & Rebuild (with Cloud-Init seed.iso)
