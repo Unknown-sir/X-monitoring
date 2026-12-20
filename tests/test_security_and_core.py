@@ -282,6 +282,27 @@ class TestSshHardeningAndRedaction(unittest.TestCase):
         src = (REPO_ROOT / "esxi_manager.py").read_text(encoding="utf-8")
         self.assertNotIn("get_system_host_keys(", src)
 
+    def test_connect_vm_with_fallback_uses_management_user_when_root_auth_fails(self):
+        mock_fb_client = mock.MagicMock()
+
+        def fake_get_ssh(host, port=22, user="root", password="", timeout=10, auto_register_first_seen=True):
+            if user == "root":
+                raise self.esxi_manager.paramiko.AuthenticationException("root password changed")
+            return mock_fb_client
+
+        with mock.patch.object(self.esxi_manager, "get_ssh_client", side_effect=fake_get_ssh):
+            ssh, eff_u, eff_p = self.esxi_manager.connect_vm_with_fallback(
+                "192.0.2.88",
+                port=22,
+                user="root",
+                password="old_root_pw",
+                fallback_user="mgmt_user",
+                fallback_password="mgmt_secret_pw",
+            )
+        self.assertIs(ssh, mock_fb_client)
+        self.assertEqual(eff_u, "mgmt_user")
+        self.assertEqual(eff_p, "mgmt_secret_pw")
+
 
 class TestHypervisorAdapter(unittest.TestCase):
     """Priority 3: Verify HypervisorAdapter factory, ESXi delegation, and Proxmox VE contract."""

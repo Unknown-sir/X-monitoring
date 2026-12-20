@@ -317,6 +317,59 @@ def get_ssh_client(
 create_ssh_client = get_ssh_client
 
 
+def get_vm_fallback_credentials(
+    fallback_user: Optional[str] = None,
+    fallback_password: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Returns optional default management SSH credentials from arguments or env vars."""
+    fb_u = (fallback_user if fallback_user is not None else os.getenv("VM_FALLBACK_SSH_USER", "")).strip()
+    fb_p = (fallback_password if fallback_password is not None else os.getenv("VM_FALLBACK_SSH_PASSWORD", "")).strip()
+    return fb_u, fb_p
+
+
+def connect_vm_with_fallback(
+    host: str,
+    port: int = 22,
+    user: str = "root",
+    password: str = "",
+    timeout: int = 10,
+    fallback_user: Optional[str] = None,
+    fallback_password: Optional[str] = None,
+    auto_heal_host_key: bool = True,
+) -> Tuple[paramiko.SSHClient, str, str]:
+    """
+    Connects to a managed VM using its primary (user, password) first.
+    - If BadHostKeyException occurs (e.g. recycled IP from a rebuilt/deleted VM) and auto_heal_host_key=True,
+      removes the stale host key and retries once.
+    - If AuthenticationException occurs (e.g. customer changed root password) and fallback management
+      credentials are configured (via Settings or VM_FALLBACK_SSH_USER/PASSWORD env vars), automatically
+      retries with the fallback management user.
+    Returns (ssh_client, effective_user, effective_password).
+    """
+    eff_u = (user or "root").strip()
+    eff_p = password or ""
+    fb_u, fb_p = get_vm_fallback_credentials(fallback_user, fallback_password)
+
+    def _try_once(u: str, p: str) -> paramiko.SSHClient:
+        try:
+            return get_ssh_client(host, port=port, user=u, password=p, timeout=timeout, auto_register_first_seen=True)
+        except paramiko.BadHostKeyException:
+            if not auto_heal_host_key:
+                raise
+            remove_known_host_key(host, port=port)
+            return get_ssh_client(host, port=port, user=u, password=p, timeout=timeout, auto_register_first_seen=True)
+
+    try:
+        ssh = _try_once(eff_u, eff_p)
+        return ssh, eff_u, eff_p
+    except paramiko.AuthenticationException:
+        if fb_u and fb_p and (fb_u != eff_u or fb_p != eff_p):
+            logger.info("Primary SSH auth failed for %s@%s:%s; retrying with fallback management user %s", eff_u, host, port, fb_u)
+            ssh = _try_once(fb_u, fb_p)
+            return ssh, fb_u, fb_p
+        raise
+
+
 def test_esxi_connection(host: str, port: int, user: str, password: str) -> Tuple[bool, str]:
     ssh = None
     try:
@@ -740,6 +793,8 @@ def apply_netplan_to_vm(
     timeout: int = 15,
     extra_cidrs_to_verify: Optional[List[str]] = None,
     new_primary_ip: Optional[str] = None,
+    fallback_user: Optional[str] = None,
+    fallback_password: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Applies Netplan YAML directly on the target Linux VM via SSH, locks cloud-init network config,
@@ -765,13 +820,15 @@ def apply_netplan_to_vm(
             and clean_old_ip not in all_netplan_ips
         )
 
-        ssh = get_ssh_client(
+        ssh, ssh_user, ssh_password = connect_vm_with_fallback(
             clean_old_ip,
             port=ssh_port,
             user=ssh_user or "root",
             password=ssh_password or "",
             timeout=timeout,
-            auto_register_first_seen=True,
+            fallback_user=fallback_user,
+            fallback_password=fallback_password,
+            auto_heal_host_key=True,
         )
 
         # Auto-detect active NIC on VM so ens160/ens192/eth0 always matches

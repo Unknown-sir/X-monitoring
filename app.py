@@ -1295,6 +1295,8 @@ def get_system_settings() -> dict:
         "capacity_reserved_ips": "0",
         "capacity_cpu_overcommit": "1.0",
         "capacity_sales_paused": "0",
+        "vm_fallback_ssh_user": os.getenv("VM_FALLBACK_SSH_USER", "").strip(),
+        "vm_fallback_ssh_password": os.getenv("VM_FALLBACK_SSH_PASSWORD", "").strip(),
     }
     try:
         conn = get_db_connection()
@@ -1307,6 +1309,14 @@ def get_system_settings() -> dict:
     except Exception:
         pass
     return defaults
+
+
+def get_vm_fallback_creds() -> tuple[str, str]:
+    """Returns configured fallback management SSH credentials (Settings > .env)."""
+    cfg = get_system_settings()
+    u = (cfg.get("vm_fallback_ssh_user") or os.getenv("VM_FALLBACK_SSH_USER", "")).strip()
+    p = (cfg.get("vm_fallback_ssh_password") or os.getenv("VM_FALLBACK_SSH_PASSWORD", "")).strip()
+    return u, p
 
 
 def set_system_setting(key: str, value: str):
@@ -1918,8 +1928,9 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
             ipv6_gateway=new_v6gw or old_v6gw,
         )
         try:
+            fb_u, fb_p = get_vm_fallback_creds()
             ok_np, np_err = esxi_manager.apply_netplan_to_vm(
-                old_ip, ssh_u, ssh_p, netplan_yaml, new_primary_ip=new_ip
+                old_ip, ssh_u, ssh_p, netplan_yaml, new_primary_ip=new_ip, fallback_user=fb_u, fallback_password=fb_p
             )
         except Exception as ex:
             ok_np, np_err = False, esxi_manager.redact_secrets(ex, [ssh_p or ""])
@@ -1960,6 +1971,8 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
                 ssh_p,
                 netplan_yaml,
                 extra_cidrs_to_verify=[new_extra_cidr],
+                fallback_user=get_vm_fallback_creds()[0],
+                fallback_password=get_vm_fallback_creds()[1],
             )
         except Exception as ex:
             ok_np, np_err = False, esxi_manager.redact_secrets(ex, [ssh_p or ""])
@@ -5966,6 +5979,7 @@ def admin_settings_page():
                 "telegram_proxy",
                 "traffic_billing_mode",
                 "support_group_chat_id",
+                "vm_fallback_ssh_user",
             ]
             for f_key in fields:
                 if f_key in request.form:
@@ -5973,6 +5987,9 @@ def admin_settings_page():
                     if f_key == "telegram_bot_username":
                         val = val.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").strip()
                     set_system_setting(f_key, val)
+            fb_pw = (request.form.get("vm_fallback_ssh_password") or "").strip()
+            if fb_pw:
+                set_system_setting("vm_fallback_ssh_password", fb_pw)
             msg = "تنظیمات درگاه کارت‌به‌کارت، ربات تلگرام و پروکسی با موفقیت ذخیره و به صورت زنده اعمال شد."
         elif action == "setup_domain_ssl":
             if session.get("role") != "owner" and session.get("username") != OWNER_USERNAME:
@@ -6839,6 +6856,8 @@ def change_ip_page(server_id):
                     srv_cred[2],
                     netplan_yaml,
                     new_primary_ip=primary_ip,
+                    fallback_user=get_vm_fallback_creds()[0],
+                    fallback_password=get_vm_fallback_creds()[1],
                 )
                 if not ok_np:
                     logging.warning("change_ip_page apply_netplan_to_vm warning for server %s: %s", server_id, np_msg)
@@ -7338,13 +7357,18 @@ def reset_traffic(server_id):
     if server:
         ip, username, password, vmid, is_suspended, esxi_ip, esxi_port, esxi_user, esxi_pass = server
         ssh = None
+        fb_u, fb_p = get_vm_fallback_creds()
         try:
-            try:
-                ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
-            except paramiko.BadHostKeyException:
-                # Recycled IP from a previously deleted/rebuilt VM: clear stale host key and retry once
-                esxi_manager.remove_known_host_key(ip, port=22)
-                ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
+            ssh, _, _ = esxi_manager.connect_vm_with_fallback(
+                ip,
+                port=22,
+                user=username,
+                password=password,
+                timeout=10,
+                fallback_user=fb_u,
+                fallback_password=fb_p,
+                auto_heal_host_key=True,
+            )
             nic = detect_iface(ssh)
             ssh.exec_command(f"vnstat -i {nic} --reset", timeout=10)
             logging.info("Traffic reset for server %s", ip)
@@ -7678,7 +7702,8 @@ def monitor_server(server_id):
         db_traffic_usage = float(db_traffic_usage or 0.0)
         traffic_limit = float(traffic_limit or 0.0)
         try:
-            ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
+            fb_u, fb_p = get_vm_fallback_creds()
+            ssh, _, _ = esxi_manager.connect_vm_with_fallback(ip, port=22, user=username, password=password, timeout=10, fallback_user=fb_u, fallback_password=fb_p)
             nic = detect_iface(ssh)
             command = (
                 "nproc; "

@@ -58,7 +58,7 @@ def monitor_one(server_id: int):
 
         ssh = None
         try:
-            ssh = esxi_manager.get_ssh_client(s.ip, port=22, user=s.username, password=s.password, timeout=10)
+            ssh, _, _ = esxi_manager.connect_vm_with_fallback(s.ip, port=22, user=s.username, password=s.password, timeout=10)
             if ssh.get_transport():
                 ssh.get_transport().set_keepalive(SSH_KEEPALIVE)
             nic = detect_iface(ssh)

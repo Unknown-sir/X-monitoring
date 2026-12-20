@@ -87,6 +87,25 @@
                         <label class="form-label">چت آیدی عددی مدیر (Admin Chat ID جهت دریافت فیش‌ها)</label>
                         <input type="text" name="admin_chat_id" value="{{ settings.admin_chat_id }}" class="form-control font-mono" placeholder="مثلاً 987654321">
                     </div>
+                    <div class="p-3 rounded-3 border border-secondary border-opacity-50 mt-2">
+                        <div class="fw-bold small text-warning mb-2">
+                            <i class="fas fa-user-shield me-1"></i>
+                            اکانت SSH پشتیبان پیش‌فرض روی همه سرورها (Fallback)
+                        </div>
+                        <div class="small text-muted mb-2">
+                            اگر مشتری رمز <code>root</code> سرور خود را تغییر دهد، چارت زنده و عملیات مدیریت شبکه به‌صورت خودکار با این یوزر/رمز به سرور وصل می‌شوند.
+                        </div>
+                        <div class="row g-2">
+                            <div class="col-md-6">
+                                <label class="form-label small text-muted">نام کاربری پشتیبان (مثلاً rskhi)</label>
+                                <input type="text" name="vm_fallback_ssh_user" value="{{ settings.vm_fallback_ssh_user or '' }}" class="form-control form-control-sm font-mono" style="direction:ltr;" placeholder="مثلاً rskhi">
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label small text-muted">رمز عبور پشتیبان {% if settings.vm_fallback_ssh_password %}<span class="text-success">(ثبت شده)</span>{% endif %}</label>
+                                <input type="password" name="vm_fallback_ssh_password" value="" class="form-control form-control-sm font-mono" style="direction:ltr;" placeholder="{% if settings.vm_fallback_ssh_password %}برای حفظ رمز فعلی خالی بگذارید{% else %}رمز عبور اکانت پشتیبان{% endif %}" autocomplete="new-password">
+                            </div>
+                        </div>
+                    </div>
                     <div>
                         <label class="form-label"><i class="fas fa-comments text-primary me-1"></i> چت آیدی گروه پشتیبانی تلگرام (متصل به چت آنلاین سایت)</label>
                         <input type="text" name="support_group_chat_id" value="{{ settings.support_group_chat_id }}" class="form-control font-mono" placeholder="مثلاً -1001234567890">
