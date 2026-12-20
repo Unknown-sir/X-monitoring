@@ -185,7 +185,10 @@
                             <div class="small text-muted">پینگ مستقیم سرور</div>
                             <div class="fs-4 fw-bold font-mono text-success mt-1"><span id="ping_time">0</span> <small class="fs-6 text-muted">ms</small></div>
                         </div>
-                        <span id="server_live_badge" class="badge bg-success-subtle text-success rounded-pill px-3 py-2">متصل</span>
+                        <div class="text-end">
+                            <span id="server_live_badge" class="badge bg-success-subtle text-success rounded-pill px-3 py-2">متصل</span>
+                            <div id="server_live_err" class="small text-danger mt-1" style="display:none; max-width:220px;"></div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -251,17 +254,32 @@ const liveChart = new Chart(ctx, {
     }
 });
 
+let monitorInFlight = false;
 function updateMetrics() {
+    if (monitorInFlight) return;
+    monitorInFlight = true;
     fetch('/monitor/{{ server_id }}')
         .then(res => res.json())
         .then(data => {
+            const badgeEl = document.getElementById('server_live_badge');
+            const errEl = document.getElementById('server_live_err');
             if (data.error) {
-                document.getElementById('server_live_badge').className = 'badge bg-danger-subtle text-danger rounded-pill px-3 py-2';
-                document.getElementById('server_live_badge').textContent = 'آفلاین';
+                badgeEl.className = data.server_status === 'auth_error'
+                    ? 'badge bg-warning-subtle text-warning rounded-pill px-3 py-2'
+                    : 'badge bg-danger-subtle text-danger rounded-pill px-3 py-2';
+                badgeEl.textContent = data.server_status === 'auth_error' ? 'خطای رمز SSH' : 'آفلاین';
+                if (errEl) {
+                    errEl.textContent = data.error;
+                    errEl.style.display = 'block';
+                }
                 return;
             }
-            document.getElementById('server_live_badge').className = 'badge bg-success-subtle text-success rounded-pill px-3 py-2';
-            document.getElementById('server_live_badge').textContent = 'متصل';
+            badgeEl.className = 'badge bg-success-subtle text-success rounded-pill px-3 py-2';
+            badgeEl.textContent = 'متصل';
+            if (errEl) {
+                errEl.style.display = 'none';
+                errEl.textContent = '';
+            }
 
             const cpuUsage = Number(data.cpu_usage || 0);
             document.getElementById('total_cpu').textContent = data.total_cpu || 0;
@@ -308,7 +326,8 @@ function updateMetrics() {
             }
             liveChart.update();
         })
-        .catch(err => console.error('monitor fetch error:', err));
+        .catch(err => console.error('monitor fetch error:', err))
+        .finally(() => { monitorInFlight = false; });
 }
 
 updateMetrics();

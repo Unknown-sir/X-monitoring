@@ -1902,6 +1902,11 @@ def _execute_ip_service(c, server_id: int, op_type: str) -> str:
         except Exception:
             pass
         invalidate_servers_cache()
+        try:
+            if new_ip:
+                esxi_manager.remove_known_host_key(new_ip.strip(), port=22)
+        except Exception:
+            pass
 
         extra_list = [x.strip() for x in re.split(r"[,\n]", old_extras) if x.strip()]
         netplan_yaml = esxi_manager.generate_netplan_yaml(
@@ -6812,6 +6817,11 @@ def change_ip_page(server_id):
         conn.commit()
         conn.close()
         invalidate_servers_cache()
+        try:
+            if primary_ip:
+                esxi_manager.remove_known_host_key(primary_ip.strip(), port=22)
+        except Exception:
+            pass
 
         if apply_remote and srv_cred:
             netplan_yaml = esxi_manager.generate_netplan_yaml(
@@ -7329,7 +7339,12 @@ def reset_traffic(server_id):
         ip, username, password, vmid, is_suspended, esxi_ip, esxi_port, esxi_user, esxi_pass = server
         ssh = None
         try:
-            ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
+            try:
+                ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
+            except paramiko.BadHostKeyException:
+                # Recycled IP from a previously deleted/rebuilt VM: clear stale host key and retry once
+                esxi_manager.remove_known_host_key(ip, port=22)
+                ssh = esxi_manager.get_ssh_client(ip, port=22, user=username, password=password, timeout=10)
             nic = detect_iface(ssh)
             ssh.exec_command(f"vnstat -i {nic} --reset", timeout=10)
             logging.info("Traffic reset for server %s", ip)
@@ -7733,10 +7748,16 @@ def monitor_server(server_id):
                 "server_status": "active",
             }
             return jsonify(data)
+        except paramiko.AuthenticationException:
+            conn.close()
+            return jsonify({
+                "error": "رمز عبور SSH سرور با پنل مطابقت ندارد (اگر رمز root سرور را عوض کرده‌اید، از پنل هماهنگ کنید).",
+                "server_status": "auth_error",
+            }), 200
         except Exception as e:
             conn.close()
-            error_msg = str(e)
-            return jsonify({"error": error_msg, "server_status": "offline"}), 500
+            safe_err = esxi_manager.redact_secrets(e, [password or ""])
+            return jsonify({"error": safe_err, "server_status": "offline"}), 200
     conn.close()
     return jsonify({"error": "Server not found"}), 404
 
