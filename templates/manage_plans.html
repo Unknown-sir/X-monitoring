@@ -51,6 +51,53 @@
   </form>
 </div>
 
+
+<!-- Hourly Pricing & Traffic Rate Settings Card -->
+<div class="card p-4 mb-4 anim-fade-up" style="border: 1px solid rgba(56, 189, 248, 0.45); background: linear-gradient(155deg, rgba(14, 30, 62, 0.85) 0%, rgba(17, 17, 41, 0.94) 100%);">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3 pb-2 border-bottom">
+    <div>
+      <h3 class="fw-bold m-0" style="font-size: 1.1rem;"><i class="fas fa-clock text-info me-1"></i> تنظیمات تعرفه سرورهای ساعتی (Pay-As-You-Go)</h3>
+      <span class="small text-muted">درصد افزایش نرخ ساعتی نسبت به ماهانه، قیمت هر گیگابایت ترافیک ساعتی و شرایط پیش‌پرداخت را مدیریت کنید</span>
+    </div>
+    <div class="d-flex gap-2 small font-mono">
+      <span class="badge bg-info-subtle">ضریب فعلی: +{{ hourly_cfg.markup_percent_display }}٪</span>
+      <span class="badge bg-primary-subtle">ترافیک ساعتی: {{ "{:,}".format(hourly_cfg.gib_price_eff) }} ت / GiB</span>
+    </div>
+  </div>
+  <form method="POST" action="{{ url_for('manage_plans_page') }}">
+    <input type="hidden" name="form_type" value="hourly_pricing">
+    <div class="row g-3 align-items-end">
+      <div class="col-12 col-md-3">
+        <label class="form-label">درصد افزایش تعرفه ساعتی نسبت به ماهانه (٪)</label>
+        <input type="number" step="0.5" min="0" max="300" name="hourly_markup_percent" value="{{ hourly_cfg.markup_percent_display }}" class="form-control font-mono text-info fw-bold" required>
+        <div class="small text-muted mt-1" style="font-size: 0.72rem;">مثال: 20 یعنی ۲۰٪ گران‌تر از معادل ماهانه</div>
+      </div>
+      <div class="col-12 col-md-3">
+        <label class="form-label">قیمت هر GiB ترافیک ساعتی (تومان)</label>
+        <input type="number" min="0" name="hourly_traffic_gib_price" value="{{ hourly_cfg.gib_price_override or '' }}" class="form-control font-mono text-gold fw-bold" placeholder="خالی = خودکار ({{ hourly_cfg.gib_price_auto }} ت)">
+        <div class="small text-muted mt-1" style="font-size: 0.72rem;">خالی بگذارید = محاسبه خودکار از تعرفه ترابایت</div>
+      </div>
+      <div class="col-6 col-md-2">
+        <label class="form-label">پیش‌پرداخت اولیه (ساعت)</label>
+        <input type="number" min="0" max="168" name="hourly_upfront_hours" value="{{ hourly_cfg.upfront_hours }}" class="form-control font-mono" required>
+      </div>
+      <div class="col-6 col-md-2">
+        <label class="form-label">پیش‌پرداخت ترافیک (GiB)</label>
+        <input type="number" min="0" max="500" name="hourly_upfront_gib" value="{{ hourly_cfg.upfront_gib }}" class="form-control font-mono" required>
+      </div>
+      <div class="col-12 col-md-2 d-grid">
+        <button type="submit" class="btn btn-primary rounded-pill py-2"><i class="fas fa-floppy-disk"></i> ذخیره ساعتی</button>
+      </div>
+      <div class="col-12">
+        <label class="d-flex align-items-center gap-2 small" style="cursor: pointer;">
+          <input type="checkbox" name="apply_to_existing_hourly" value="1" checked style="accent-color: #38BDF8;">
+          <span>نرخ جدید ساعتی روی سرورهای ساعتی <strong>فعال فعلی</strong> نیز به‌صورت زنده اعمال شود</span>
+        </label>
+      </div>
+    </div>
+  </form>
+</div>
+
 <div class="card p-3 mb-4 anim-fade-up" style="border: 1px solid rgba(244, 63, 94, 0.45); background: linear-gradient(135deg, rgba(244, 63, 94, 0.10), rgba(139, 92, 246, 0.10));">
   <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
     <div><span class="cc-promo-badge"><i class="fas fa-fire"></i> تخفیف مناسبتی (بلک فرایدی)</span><span class="small text-muted ms-2">فعال/غیرفعال‌سازی گروهی روی همه پلن‌ها</span></div>

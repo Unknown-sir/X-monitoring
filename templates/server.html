@@ -8,6 +8,17 @@
     <div class="card px-3 py-2"><span class="text-muted small">مصرف ثبت‌شده</span><strong>{{ '%.2f'|format(server.traffic_usage or 0) }} GiB</strong></div>
   </div>
 </div>
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+  <div class="small text-muted">مصرف دوره: <strong class="font-mono text-info" id="srvDeltaLbl">—</strong> • میانگین روزانه: <strong class="font-mono text-gold" id="srvAvgLbl">—</strong></div>
+  <div class="btn-group btn-group-sm">
+    <button type="button" class="btn btn-primary" id="srvBtn24h" onclick="setSrvRange('24h')">۲۴ ساعت</button>
+    <button type="button" class="btn btn-outline-primary" id="srvBtn7d" onclick="setSrvRange('7d')">۷ روز</button>
+    <button type="button" class="btn btn-outline-primary" id="srvBtn30d" onclick="setSrvRange('30d')">۳۰ روز</button>
+  </div>
+</div>
 <div class="card p-4" style="height: 360px;"><canvas id="chart"></canvas></div>
-<script>const sid={{ server.id }}, ctx=document.getElementById('chart'); let chart; async function loadSeries(){ const d=await(await fetch(`/api/server/${sid}/series?limit=3600`)).json(); const l=d.map(p=>new Date(p.t).toLocaleTimeString()), v=d.map(p=>p.traffic_gb); if(!chart){ chart=new Chart(ctx,{type:'line',data:{labels:l,datasets:[{label:'ترافیک (GiB)',data:v,borderColor:'#8B5CF6',borderWidth:2,tension:0.35,pointRadius:0}]},options:{animation:false,responsive:true,maintainAspectRatio:false}}); } else { chart.data.labels=l; chart.data.datasets[0].data=v; chart.update(); } } loadSeries(); setInterval(loadSeries, 1000);</script>
+<script>const sid={{ server.id }}, ctx=document.getElementById('chart'); let chart; async function loadSeries(){ const d=await(await fetch(`/api/server/${sid}/series?limit=3600`)).json(); const l=d.map(p=>new Date(p.t).toLocaleTimeString()), v=d.map(p=>p.traffic_gb); if(!chart){ chart=new Chart(ctx,{type:'line',data:{labels:l,datasets:[{label:'ترافیک (GiB)',data:v,borderColor:'#8B5CF6',borderWidth:2,tension:0.35,pointRadius:0}]},options:{animation:false,responsive:true,maintainAspectRatio:false}}); } else { chart.data.labels=l; chart.data.datasets[0].data=v; chart.update(); } } let curRng='24h';
+function setSrvRange(r){ curRng=r; ['24h','7d','30d'].forEach(k=>{ const b=document.getElementById('srvBtn'+k); if(b) b.className=(k===r)?'btn btn-primary':'btn btn-outline-primary'; }); loadHistSeries(); }
+async function loadHistSeries(){ const d=await(await fetch(`/api/server/${sid}/series?range=${curRng}`)).json(); const pts=d.points||[]; document.getElementById('srvDeltaLbl').textContent=Number(d.delta_gib||0).toFixed(2)+' GiB'; document.getElementById('srvAvgLbl').textContent=Number(d.avg_gib_per_day||0).toFixed(2)+' GiB/روز'; const l=pts.map(p=>new Date(p.t).toLocaleString()), v=pts.map(p=>p.traffic_gb); if(!chart){ chart=new Chart(ctx,{type:'line',data:{labels:l,datasets:[{label:'ترافیک (GiB)',data:v,borderColor:'#8B5CF6',backgroundColor:'rgba(139,92,246,0.16)',fill:true,borderWidth:2,tension:0.35,pointRadius:1}]},options:{animation:false,responsive:true,maintainAspectRatio:false}}); } else { chart.data.labels=l; chart.data.datasets[0].data=v; chart.update(); } }
+loadHistSeries(); setInterval(loadHistSeries, 15000);</script>
 {% endblock %}

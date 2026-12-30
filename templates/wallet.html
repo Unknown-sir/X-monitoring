@@ -1,5 +1,55 @@
 {% extends "base.html" %}
-{% block title %}شارژ کیف پول و ارسال فیش | آیرون کور کلود{% endblock %}
+{% block title %}شارژ کیف پول و ارسال فیش | آیرون کور کلود
+<!-- Transparent Wallet Ledger (All Deposits & Hourly/Traffic Deductions) -->
+<div class="card p-4 mt-4 anim-fade-up">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+    <div>
+      <h3 class="fw-bold m-0" style="font-size: 1.15rem;"><i class="fas fa-book-open text-info me-1"></i> گردش حساب شفاف کیف پول (Wallet Ledger)</h3>
+      <span class="small text-muted">ریز کامل واریزها، کسر هزینه ساعتی، کسر ترافیک مصرفی، خریدها و تغییرات موجودی</span>
+    </div>
+    <span class="badge bg-primary-subtle font-mono">{{ wallet_ledger|length if wallet_ledger else 0 }} تراکنش اخیر</span>
+  </div>
+  {% if wallet_ledger %}
+  <div class="table-responsive">
+    <table class="table small align-middle mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>نوع تراکنش</th>
+          <th>توضیحات / سرور</th>
+          <th>مبلغ (تومان)</th>
+          <th>مانده پس از تراکنش</th>
+          <th>تاریخ</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for tx in wallet_ledger %}
+        <tr>
+          <td class="font-mono text-muted">#{{ tx.id }}</td>
+          <td>
+            {% if tx.amount >= 0 %}
+              <span class="badge bg-success-subtle"><i class="fas fa-arrow-down me-1"></i>{{ tx.tx_label }}</span>
+            {% else %}
+              <span class="badge bg-danger-subtle"><i class="fas fa-arrow-up me-1"></i>{{ tx.tx_label }}</span>
+            {% endif %}
+          </td>
+          <td class="small">{{ tx.description }}{% if tx.server_name %} <span class="badge bg-primary-subtle font-mono ms-1">{{ tx.server_name }}</span>{% endif %}</td>
+          <td class="font-mono fw-bold {{ 'text-success' if tx.amount >= 0 else 'text-danger' }}">
+            {{ '+' if tx.amount > 0 else '' }}{{ "{:,}".format(tx.amount) }}
+          </td>
+          <td class="font-mono text-gold">{{ "{:,}".format(tx.balance_after) }} ت</td>
+          <td class="font-mono text-muted" style="font-size: 0.74rem;">{{ tx.created_at | jalali }} {{ tx.created_at[11:16] if tx.created_at|length >= 16 else '' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="text-center text-muted py-4 small">هنوز تراکنشی در گردش حساب کیف پول ثبت نشده است.</div>
+  {% endif %}
+</div>
+
+{% endblock %}
 {% block content %}
 <div class="row g-4 anim-fade-up">
   <div class="col-12 col-xl-6">
@@ -8,6 +58,14 @@
         <h2 class="fw-extrabold m-0" style="font-size: 1.25rem;"><i class="fas fa-wallet text-primary me-1"></i> شارژ کیف پول (کارت به کارت)</h2>
         <span class="badge bg-purple font-mono" style="font-size: 0.9rem;">موجودی: {{ "{:,}".format(wallet_balance|default(0)) }} ت</span>
       </div>
+            {% if wallet_runway and wallet_runway.has_hourly %}
+      <div class="alert alert-{{ 'danger' if wallet_runway.level == 'danger' else ('warning' if wallet_runway.level == 'warning' else 'info') }} py-2 px-3 small mb-3">
+        <i class="fas fa-hourglass-half me-1"></i>
+        <strong>تخمین اعتبار برای سرورهای ساعتی:</strong> {{ wallet_runway.label }}
+        {% if wallet_runway.eta_date %} (تخمین صفر شدن: <span class="font-mono fw-bold">{{ wallet_runway.eta_date }}</span>){% endif %}
+        {% if wallet_runway.burn_per_hour %} • نرخ مصرف فعلی: <span class="font-mono">{{ "{:,}".format(wallet_runway.burn_per_hour|round|int) }} ت/ساعت</span>{% endif %}
+      </div>
+      {% endif %}
       <div class="cc-bank-card mb-4">
         <div class="d-flex justify-content-between align-items-center mb-2"><span class="small text-gold fw-bold"><i class="fas fa-building-columns me-1"></i> {{ sys_cfg.bank_name }}</span><span class="badge bg-primary-subtle">درگاه کارت به کارت آیرون کور کلود</span></div>
         <div class="d-flex justify-content-between align-items-center my-3"><div class="font-mono fw-extrabold" style="font-size: 1.45rem; letter-spacing: 2px;">{{ sys_cfg.bank_card_number }}</div><button type="button" class="btn btn-sm btn-outline-primary rounded-pill" onclick="copyText('{{ sys_cfg.bank_card_number }}')"><i class="fas fa-copy"></i> کپی</button></div>

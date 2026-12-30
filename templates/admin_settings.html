@@ -72,6 +72,24 @@
               <option value="both" {% if settings.traffic_billing_mode == 'both' %}selected{% endif %}>↕️ مجموع دانلود + آپلود محاسبه شود</option>
             </select>
           </div>
+
+          <div class="p-3 rounded mt-2" style="background: rgba(245, 158, 11, 0.10); border: 1px solid rgba(245, 158, 11, 0.4);">
+            <div class="fw-bold small text-warning mb-2"><i class="fas fa-bell me-1"></i> تنظیمات هشدار هوشمند (تیکت خودکار به مشتری)</div>
+            <div class="row g-2">
+              <div class="col-4">
+                <label class="form-label small text-muted">هشدار کیف پول (ساعت مانده)</label>
+                <input type="number" min="1" max="168" name="low_wallet_alert_hours" value="{{ settings.low_wallet_alert_hours or '6' }}" class="form-control form-control-sm font-mono">
+              </div>
+              <div class="col-4">
+                <label class="form-label small text-muted">حداقل موجودی هشدار (تومان)</label>
+                <input type="number" min="0" step="5000" name="low_wallet_alert_toman" value="{{ settings.low_wallet_alert_toman or '20000' }}" class="form-control form-control-sm font-mono">
+              </div>
+              <div class="col-4">
+                <label class="form-label small text-muted">آستانه ترافیک ماهانه (٪)</label>
+                <input type="number" min="50" max="99" name="low_traffic_alert_pct" value="{{ settings.low_traffic_alert_pct or '85' }}" class="form-control form-control-sm font-mono">
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>

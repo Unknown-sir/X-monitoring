@@ -498,28 +498,129 @@ def build_cloud_init_iso(meta_data: str, user_data: str, network_config: str) ->
     return bytes(iso)
 
 
-def generate_cloud_init_configs(vm_name: str, ssh_user: str, ssh_password: str, netplan_yaml: str) -> Tuple[str, str, str]:
+ONE_CLICK_APP_COMMANDS: Dict[str, List[str]] = {
+    "docker": [
+        "curl -fsSL https://get.docker.com | sh || (DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-plugin || true)",
+        "systemctl enable docker && systemctl start docker || true",
+    ],
+    "nginx": [
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx certbot python3-certbot-nginx || true",
+        "systemctl enable nginx && systemctl start nginx || true",
+    ],
+    "nodejs": [
+        "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - || true",
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs build-essential || true",
+        "npm install -g pm2 || true",
+    ],
+    "wireguard": [
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard wireguard-tools qrencode || true",
+        "sysctl -w net.ipv4.ip_forward=1 || true",
+    ],
+    "lemp": [
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx mariadb-server php-fpm php-mysql || true",
+        "systemctl enable nginx mariadb && systemctl start nginx mariadb || true",
+    ],
+}
+
+
+def generate_cloud_init_configs(
+    vm_name: str,
+    ssh_user: str,
+    ssh_password: str,
+    netplan_yaml: str,
+    ssh_public_keys: Optional[List[str]] = None,
+    app_slug: Optional[str] = None,
+) -> Tuple[str, str, str]:
     instance_id = f"{vm_name}-{int(time.time())}"
     meta_data = f"instance-id: {instance_id}\nlocal-hostname: {vm_name}\n"
+    clean_keys = [
+        k.strip().replace("\r", "").replace("\n", "")
+        for k in (ssh_public_keys or [])
+        if k and k.strip().startswith(("ssh-rsa ", "ssh-ed25519 ", "ecdsa-sha2-"))
+    ]
+    key_yaml = ""
+    if clean_keys:
+        key_yaml = "    ssh_authorized_keys:\n" + "".join(f"      - {k}\n" for k in clean_keys)
+
     if ssh_user == "root":
-        user_block = ""
+        user_block = (
+            f"users:\n  - name: root\n{key_yaml}" if clean_keys else ""
+        )
         chpasswd_list = f"    root:{ssh_password}"
         runcmd_pw = f"  - echo 'root:{ssh_password}' | chpasswd\n"
     else:
-        user_block = f"users:\n  - name: {ssh_user}\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    shell: /bin/bash\n    lock_passwd: false\n"
+        user_block = (
+            f"users:\n  - name: {ssh_user}\n    sudo: ALL=(ALL) NOPASSWD:ALL\n"
+            f"    shell: /bin/bash\n    lock_passwd: false\n{key_yaml}"
+        )
         chpasswd_list = f"    {ssh_user}:{ssh_password}\n    root:{ssh_password}"
         runcmd_pw = f"  - echo 'root:{ssh_password}' | chpasswd\n  - echo '{ssh_user}:{ssh_password}' | chpasswd\n"
+
+    key_runcmd = ""
+    if clean_keys:
+        key_runcmd = "  - mkdir -p /root/.ssh && chmod 700 /root/.ssh\n"
+        for k in clean_keys:
+            key_runcmd += f"  - grep -qxF {shlex.quote(k)} /root/.ssh/authorized_keys 2>/dev/null || echo {shlex.quote(k)} >> /root/.ssh/authorized_keys\n"
+        key_runcmd += "  - chmod 600 /root/.ssh/authorized_keys\n"
+
+    app_cmds = ONE_CLICK_APP_COMMANDS.get((app_slug or "").strip().lower(), [])
+    app_runcmd = "".join(f"  - {cmd}\n" for cmd in app_cmds)
 
     user_data = (
         "#cloud-config\ndisable_root: false\nssh_pwauth: true\n"
         f"{user_block}chpasswd:\n  expire: false\n  list: |\n{chpasswd_list}\nruncmd:\n{runcmd_pw}"
+        f"{key_runcmd}"
         "  - sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config\n"
         "  - sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config\n"
         "  - systemctl restart ssh || systemctl restart sshd\n"
         "  - netplan apply\n"
         "  - (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vnstat sysstat || true) && (systemctl enable vnstat && systemctl restart vnstat || true)\n"
+        f"{app_runcmd}"
     )
     return meta_data, user_data, netplan_yaml
+
+
+def set_linux_hostname_via_ssh(
+    vm_ip: str,
+    ssh_user: str,
+    ssh_password: str,
+    new_hostname: str,
+    ssh_port: int = 22,
+    timeout: int = 12,
+    fallback_user: Optional[str] = None,
+    fallback_password: Optional[str] = None,
+) -> Tuple[bool, str]:
+    clean_host = re.sub(r"[^a-zA-Z0-9.-]", "", (new_hostname or "").strip().lower()).strip(".-")
+    if not clean_host or len(clean_host) < 2 or len(clean_host) > 63:
+        return False, "فرمت Hostname نامعتبر است (فقط حروف انگلیسی، عدد، نقطه و خط تیره)."
+    if not vm_ip or "در انتظار" in str(vm_ip):
+        return False, "آی‌پی معتبر ثبت نشده است."
+    ssh = None
+    try:
+        ssh, eff_u, eff_p = connect_vm_with_fallback(
+            vm_ip, port=ssh_port, user=ssh_user or "root", password=ssh_password or "",
+            timeout=timeout, fallback_user=fallback_user, fallback_password=fallback_password,
+        )
+        qh = shlex.quote(clean_host)
+        script = (
+            f"hostnamectl set-hostname {qh} 2>/dev/null || (echo {qh} > /etc/hostname && hostname {qh}); "
+            f"grep -q '127.0.1.1' /etc/hosts && sed -i 's/^127\.0\.1\.1.*/127.0.1.1\t'{qh}'/' /etc/hosts || echo -e '127.0.1.1\t'{qh} >> /etc/hosts"
+        )
+        cmd = script if eff_u == "root" else f"echo {shlex.quote(eff_p)} | sudo -S -p '' bash -c {shlex.quote(script)}"
+        rc, _, err = _exec_wait(ssh, cmd, timeout=15)
+        if rc != 0:
+            return False, f"خطا در اعمال Hostname روی سرور: {err[:120]}"
+        return True, f"Hostname سرور با موفقیت به {clean_host} تغییر یافت."
+    except paramiko.AuthenticationException:
+        return False, "احراز هویت SSH سرور ناموفق بود."
+    except (paramiko.SSHException, socket.timeout, OSError) as exc:
+        return False, f"خطا در اتصال به سرور: {redact_secrets(exc, [ssh_password or ''])}"
+    finally:
+        if ssh is not None:
+            try:
+                ssh.close()
+            except OSError:
+                pass
 
 
 def _normalize_prefix(netmask_or_prefix: str) -> str:

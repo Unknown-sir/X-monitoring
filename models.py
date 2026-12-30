@@ -25,6 +25,7 @@ class User(Base):
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     ban_reason: Mapped[str] = mapped_column(Text, nullable=True)
     banned_at: Mapped[str] = mapped_column(String(64), nullable=True)
+    last_low_wallet_ticket_at: Mapped[str] = mapped_column(String(64), nullable=True)
 
 
 class UserServer(Base):
@@ -139,6 +140,9 @@ class Server(Base):
     template_vmdk: Mapped[str] = mapped_column(String(500), nullable=True)
     last_esxi_rx_bytes: Mapped[int] = mapped_column(Integer, default=0)
     last_esxi_tx_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    low_traffic_ticket_sent_at: Mapped[str] = mapped_column(String(64), nullable=True)
+    rdns_ptr: Mapped[str] = mapped_column(String(255), nullable=True)
+    app_slug: Mapped[str] = mapped_column(String(64), nullable=True)
 
     esxi_host: Mapped["EsxiHost"] = relationship(back_populates="servers")
     samples: Mapped[list["TrafficSample"]] = relationship(back_populates="server", cascade="all,delete-orphan")
@@ -319,4 +323,28 @@ class BannedIp(Base):
     ip = Column(String(64), unique=True, nullable=False)
     reason = Column(Text, nullable=True)
     banned_by = Column(String(120), nullable=True)
+    created_at = Column(String(64), nullable=False)
+
+
+class WalletTransaction(Base):
+    __tablename__ = "wallet_transactions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    amount = Column(Integer, nullable=False)
+    balance_after = Column(Integer, nullable=False, default=0)
+    tx_type = Column(String(64), nullable=False)
+    server_id = Column(Integer, nullable=True)
+    description = Column(Text, nullable=True)
+    created_at = Column(String(64), nullable=False)
+
+
+class UserSshKey(Base):
+    __tablename__ = "user_ssh_keys"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    label = Column(String(120), nullable=False)
+    public_key = Column(Text, nullable=False)
+    fingerprint = Column(String(128), nullable=True)
     created_at = Column(String(64), nullable=False)

@@ -392,7 +392,7 @@
       <div class="text-center mb-4">
         <span class="badge bg-info-subtle font-mono mb-2"><i class="fas fa-clock me-1"></i> Pay-As-You-Go Hourly Cloud</span>
         <h2 class="fw-extrabold mb-2" style="font-size: 1.75rem;">تعرفه سرورهای مجازی ساعتی آیرون کور کلود</h2>
-        <p class="text-muted small">بدون سقف حجم ترافیک (نامحدود) • کسر خودکار هر ساعت استفاده و ترافیک مصرفی از کیف پول (تعرفه ماهانه + ۲۰٪) • متصل تا زمانی که موجودی کیف پول مثبت باشد</p>
+        <p class="text-muted small">بدون سقف حجم ترافیک (نامحدود) • کسر خودکار هر ساعت استفاده و ترافیک مصرفی از کیف پول (تعرفه ماهانه + {{ hourly_cfg.markup_percent_display if hourly_cfg else 20 }}٪) • متصل تا زمانی که موجودی کیف پول مثبت باشد</p>
       </div>
 
       <div class="row g-4">
@@ -408,7 +408,7 @@
               {{ "{:,}".format(plan.hourly_price) }} <span class="small fw-normal text-muted" style="font-size: 0.82rem;">تومان / ساعت</span>
             </div>
             <div class="small text-muted mb-2 font-mono" style="font-size: 0.76rem;">
-              هر گیگابایت ترافیک: {{ "{:,}".format(((addon_tariffs.tb_eff / 1000.0) * 1.20)|round|int if addon_tariffs else 900) }} تومان
+              هر گیگابایت ترافیک: {{ "{:,}".format(hourly_cfg.gib_price_eff if hourly_cfg else 900) }} تومان
             </div>
             <ul class="cc-spec-list">
               <li><span class="text-muted">پردازنده</span><strong class="font-mono">{{ plan.cpus }} Core</strong></li>
@@ -446,6 +446,81 @@
         </div>
         {% endfor %}
       </div>
+
+      <!-- Interactive Hourly VPS Cost Calculator -->
+      <div class="card p-4 mt-4" style="border: 1px solid rgba(56, 189, 248, 0.45); background: linear-gradient(155deg, rgba(16, 26, 60, 0.92) 0%, rgba(17, 17, 41, 0.96) 100%);">
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3 pb-2 border-bottom">
+          <div>
+            <h3 class="fw-extrabold m-0" style="font-size: 1.15rem;"><i class="fas fa-calculator text-info me-1"></i> ماشین‌حساب هوشمند هزینه سرور ساعتی</h3>
+            <span class="small text-muted">مدت زمان استفاده و حجم ترافیک تخمینی را انتخاب کنید تا هزینه دقیق را به‌صورت زنده ببینید</span>
+          </div>
+          <span class="badge bg-info-subtle font-mono">نرخ ترافیک: {{ "{:,}".format(hourly_cfg.gib_price_eff if hourly_cfg else 900) }} ت / GiB</span>
+        </div>
+        <div class="row g-4 align-items-center">
+          <div class="col-12 col-lg-7 d-flex flex-column gap-3">
+            <div>
+              <label class="form-label small fw-bold">انتخاب پلن سرور</label>
+              <select id="calcPlanSelect" class="form-select form-select-sm" onchange="recalcHourlySim()">
+                {% for p in plans %}
+                <option value="{{ p.hourly_price }}" data-monthly="{{ p.effective_price }}" data-name="{{ p.name_fa }}">{{ p.name_fa }} ({{ p.cpus }}C / {{ p.ram_gb }}GB RAM — {{ "{:,}".format(p.hourly_price) }} ت/ساعت)</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div>
+              <label class="form-label small d-flex justify-content-between">
+                <span>مدت زمان استفاده:</span>
+                <strong class="font-mono text-info" id="calcHoursLbl">۲۴ ساعت (۱ روز)</strong>
+              </label>
+              <input type="range" id="calcHoursRange" min="1" max="720" value="24" class="form-range" oninput="recalcHourlySim()">
+            </div>
+            <div>
+              <label class="form-label small d-flex justify-content-between">
+                <span>حجم ترافیک مصرفی تخمینی:</span>
+                <strong class="font-mono text-gold" id="calcGibLbl">50 GiB</strong>
+              </label>
+              <input type="range" id="calcGibRange" min="0" max="2000" step="10" value="50" class="form-range" oninput="recalcHourlySim()">
+            </div>
+          </div>
+          <div class="col-12 col-lg-5">
+            <div class="p-3 rounded-4" style="background: rgba(10, 10, 26, 0.72); border: 1px solid rgba(139, 92, 246, 0.35);">
+              <div class="d-flex justify-content-between small mb-2"><span class="text-muted">هزینه زمان استفاده:</span><strong class="font-mono text-info" id="calcBaseOut">0 تومان</strong></div>
+              <div class="d-flex justify-content-between small mb-2"><span class="text-muted">هزینه ترافیک مصرفی:</span><strong class="font-mono text-gold" id="calcTrafficOut">0 تومان</strong></div>
+              <hr class="my-2" style="border-color: var(--border-subtle);">
+              <div class="d-flex justify-content-between align-items-center mb-2">
+                <span class="fw-bold">جمع کل تخمینی:</span>
+                <span class="fw-extrabold font-mono text-success" style="font-size: 1.35rem;" id="calcTotalOut">0 تومان</span>
+              </div>
+              <div class="small text-muted mb-3" id="calcCompareHint"></div>
+              <a href="{{ url_for('order_vps_page', mode='hourly') if logged_in else url_for('register') }}" class="btn btn-primary w-100 rounded-pill btn-sm">
+                <i class="fas fa-bolt me-1"></i> سفارش آنی سرور ساعتی
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+      <script>
+      const CALC_GIB_RATE = {{ hourly_cfg.gib_price_eff if hourly_cfg else 900 }};
+      function recalcHourlySim() {
+        const sel = document.getElementById("calcPlanSelect"); if (!sel) return;
+        const opt = sel.selectedOptions[0];
+        const hrPrice = Number(sel.value || 1983);
+        const moPrice = Number(opt ? opt.dataset.monthly : 1190000);
+        const hrs = Number(document.getElementById("calcHoursRange").value || 24);
+        const gib = Number(document.getElementById("calcGibRange").value || 0);
+        const days = Math.floor(hrs / 24), remH = hrs % 24;
+        document.getElementById("calcHoursLbl").innerText = hrs + " ساعت" + (days > 0 ? (" (" + days + " روز" + (remH ? " و " + remH + " ساعت" : "") + ")") : "");
+        document.getElementById("calcGibLbl").innerText = gib + " GiB";
+        const baseC = Math.round(hrs * hrPrice), trC = Math.round(gib * CALC_GIB_RATE), tot = baseC + trC;
+        document.getElementById("calcBaseOut").innerText = baseC.toLocaleString("en-US") + " تومان";
+        document.getElementById("calcTrafficOut").innerText = trC.toLocaleString("en-US") + " تومان";
+        document.getElementById("calcTotalOut").innerText = tot.toLocaleString("en-US") + " تومان";
+        document.getElementById("calcCompareHint").innerText = tot >= moPrice
+          ? "💡 پیشنهاد: برای این میزان مصرف، خرید پلن ماهانه (" + moPrice.toLocaleString("en-US") + " تومان) به‌صرفه‌تر است."
+          : "✅ با مدل ساعتی " + (moPrice - tot).toLocaleString("en-US") + " تومان نسبت به پلن ماهانه صرفه‌جویی می‌کنید.";
+      }
+      document.addEventListener("DOMContentLoaded", recalcHourlySim);
+      </script>
+
     </div>
   </section>
 

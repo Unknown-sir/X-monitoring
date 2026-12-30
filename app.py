@@ -346,6 +346,17 @@ def init_db():
     c.execute("CREATE TABLE IF NOT EXISTS live_chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, sender TEXT NOT NULL DEFAULT 'user', sender_name TEXT DEFAULT NULL, message_text TEXT NOT NULL, tg_message_id INTEGER DEFAULT NULL, created_at TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS coupons (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, discount_type TEXT NOT NULL DEFAULT 'percent', discount_value INTEGER NOT NULL DEFAULT 10, scope TEXT NOT NULL DEFAULT 'server', max_uses INTEGER NOT NULL DEFAULT 10, used_count INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS system_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS wallet_transactions ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount INTEGER NOT NULL, "
+        "balance_after INTEGER NOT NULL DEFAULT 0, tx_type TEXT NOT NULL, server_id INTEGER DEFAULT NULL, "
+        "description TEXT DEFAULT NULL, created_at TEXT NOT NULL)"
+    )
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS user_ssh_keys ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, label TEXT NOT NULL, "
+        "public_key TEXT NOT NULL, fingerprint TEXT DEFAULT NULL, created_at TEXT NOT NULL)"
+    )
     c.execute("CREATE TABLE IF NOT EXISTS payment_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, username TEXT NOT NULL, request_type TEXT NOT NULL, title TEXT NOT NULL, amount_toman INTEGER NOT NULL DEFAULT 0, receipt_filename TEXT NOT NULL, tracking_note TEXT DEFAULT NULL, payload_json TEXT DEFAULT NULL, status TEXT NOT NULL DEFAULT 'pending', reject_reason TEXT DEFAULT NULL, decided_by TEXT DEFAULT NULL, decided_at TEXT DEFAULT NULL, telegram_msg_id INTEGER DEFAULT NULL, fulfillment_note TEXT DEFAULT NULL, created_at TEXT NOT NULL)")
 
     now_init = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
@@ -358,6 +369,10 @@ def init_db():
         ("upgrade_cpu_price", "250000"), ("upgrade_ram_price", "180000"), ("upgrade_disk_price", "25000"),
         ("max_cpu_pool", "64"), ("max_ram_gb_pool", "64"), ("max_disk_gb_pool", "1000"),
         ("last_db_backup_at", ""), ("traffic_billing_mode", "download"), ("last_hourly_traffic_report_at", ""),
+        ("hourly_markup_percent", "20"), ("hourly_traffic_gib_price", ""),
+        ("hourly_upfront_hours", "12"), ("hourly_upfront_gib", "10"),
+        ("low_wallet_alert_hours", "6"), ("low_wallet_alert_toman", "20000"),
+        ("low_traffic_alert_pct", "85"),
     ]:
         c.execute("INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)", (sk, sv, now_init))
 
@@ -386,6 +401,9 @@ def init_db():
         ("expires_at", "TEXT DEFAULT NULL"), ("expiry_warned_at", "TEXT DEFAULT NULL"), ("monthly_price", "INTEGER DEFAULT 0"),
         ("os_name", "TEXT DEFAULT 'Ubuntu 22.04 LTS'"), ("template_vmdk", "TEXT DEFAULT NULL"),
         ("last_esxi_rx_bytes", "INTEGER DEFAULT 0"), ("last_esxi_tx_bytes", "INTEGER DEFAULT 0"),
+        ("low_traffic_ticket_sent_at", "TEXT DEFAULT NULL"),
+        ("rdns_ptr", "TEXT DEFAULT NULL"),
+        ("app_slug", "TEXT DEFAULT NULL"),
     ]:
         if col_name not in cols:
             try:
@@ -407,6 +425,7 @@ def init_db():
         ("kyc_status", "TEXT DEFAULT 'unverified'"), ("kyc_required", "INTEGER DEFAULT 0"),
         ("kyc_reject_reason", "TEXT DEFAULT NULL"), ("kyc_submitted_at", "TEXT DEFAULT NULL"),
         ("gender", "TEXT DEFAULT NULL"), ("is_banned", "INTEGER DEFAULT 0"), ("ban_reason", "TEXT DEFAULT NULL"), ("banned_at", "TEXT DEFAULT NULL"),
+        ("last_low_wallet_ticket_at", "TEXT DEFAULT NULL"),
     ]:
         if k_col not in ucols:
             try:
@@ -723,6 +742,13 @@ def get_system_settings() -> dict:
         "capacity_reserved_ips": "0", "capacity_cpu_overcommit": "1.0", "capacity_sales_paused": "0",
         "vm_fallback_ssh_user": os.getenv("VM_FALLBACK_SSH_USER", "").strip(),
         "vm_fallback_ssh_password": os.getenv("VM_FALLBACK_SSH_PASSWORD", "").strip(),
+        "hourly_markup_percent": "20",
+        "hourly_traffic_gib_price": "",
+        "hourly_upfront_hours": "12",
+        "hourly_upfront_gib": "10",
+        "low_wallet_alert_hours": "6",
+        "low_wallet_alert_toman": "20000",
+        "low_traffic_alert_pct": "85",
     }
     try:
         conn = get_db_connection()
@@ -926,6 +952,7 @@ sync_user_hourly_servers_by_wallet = sync_user_servers_by_wallet
 def _execute_vps_provisioning(
     c, user_id: int, username: str, plan_id: int, vm_label: str, root_password: str,
     os_template_id: int | None = None, billing_type: str = "monthly",
+    ssh_key_ids: list | None = None, app_slug: str | None = None,
 ) -> str:
     c.execute(
         "SELECT id, code, name_fa, cpus, ram_gb, disk_gb, traffic_gib, "
@@ -982,15 +1009,17 @@ def _execute_vps_provisioning(
         eff_plan_label = "سرور تست ۱ ساعته (امکانات پایه)"
         init_test_exp = (now_dt + datetime.timedelta(hours=1)).isoformat()
     elif billing_type == "hourly":
-        # Hourly VPS has NO traffic cap (0.0 = unlimited); billed per hour + per GiB from wallet
+        # Hourly VPS has NO traffic cap (0.0 = unlimited); billed per hour + per GiB using admin-configured tariffs
+        _hcfg_p = get_hourly_pricing_config()
         expires_at_str = "ساعتی (بدون محدودیت حجم)"
         eff_traffic_limit = 0.0
-        eff_hourly_rate = int(round((plan_price / 720.0) * 1.20))
+        eff_hourly_rate = int(round((plan_price / 720.0) * _hcfg_p["markup_multiplier"]))
         eff_monthly_price = plan_price
         eff_plan_label = f"{p_name_fa} (ساعتی)"
-        init_min_del = (now_dt + datetime.timedelta(hours=12)).isoformat()
-        init_last_billed = (now_dt + datetime.timedelta(hours=12)).isoformat()
-        init_billed_gib = 10.0
+        up_h = int(_hcfg_p["upfront_hours"])
+        init_min_del = (now_dt + datetime.timedelta(hours=up_h)).isoformat() if up_h > 0 else None
+        init_last_billed = (now_dt + datetime.timedelta(hours=up_h)).isoformat()
+        init_billed_gib = float(_hcfg_p["upfront_gib"])
     else:
         expires_at_str = (now_dt + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
         eff_traffic_limit = float(traffic_gib or 0.0)
@@ -1012,12 +1041,26 @@ def _execute_vps_provisioning(
          billing_type, eff_hourly_rate, init_last_billed, init_billed_gib, init_test_exp, init_min_del),
     )
     srv_id = c.lastrowid
+    clean_app = (app_slug or "").strip().lower()
+    if clean_app and clean_app != "none":
+        c.execute("UPDATE servers SET app_slug=? WHERE id=?", (clean_app, srv_id))
+    selected_pub_keys = []
+    if ssh_key_ids:
+        clean_kids = [int(k) for k in ssh_key_ids if str(k).isdigit()]
+        if clean_kids:
+            qmarks = ",".join("?" for _ in clean_kids)
+            selected_pub_keys = [
+                r[0] for r in c.execute(
+                    f"SELECT public_key FROM user_ssh_keys WHERE user_id=? AND id IN ({qmarks})",
+                    [int(user_id)] + clean_kids,
+                ).fetchall() if r and r[0]
+            ]
 
     if esxi_row and pool_row:
-        def _bg_provision(target_srv_id, e_row, p_ip, gw, nm, v6, v6gw, m_addr, c_name, r_pw, c_cpus, c_ram, c_disk, c_vmdk):
+        def _bg_provision(target_srv_id, e_row, p_ip, gw, nm, v6, v6gw, m_addr, c_name, r_pw, c_cpus, c_ram, c_disk, c_vmdk, pub_keys_arg, app_arg):
             try:
                 netplan_yaml = esxi_manager.generate_netplan_yaml(primary_ipv4=p_ip, gateway_ipv4=gw, netmask_or_prefix=nm or "25", ipv6=v6, ipv6_gateway=v6gw)
-                meta_d, user_d, net_d = esxi_manager.generate_cloud_init_configs(vm_name=c_name, ssh_user="root", ssh_password=r_pw, netplan_yaml=netplan_yaml)
+                meta_d, user_d, net_d = esxi_manager.generate_cloud_init_configs(vm_name=c_name, ssh_user="root", ssh_password=r_pw, netplan_yaml=netplan_yaml, ssh_public_keys=pub_keys_arg, app_slug=app_arg)
                 seed_iso = esxi_manager.build_cloud_init_iso(meta_d, user_d, net_d)
                 ok, created_vmid, detail_msg = esxi_manager.create_vm_on_esxi(
                     esxi_host=e_row[1], esxi_port=e_row[2], esxi_user=e_row[3], esxi_password=e_row[4],
@@ -1030,7 +1073,8 @@ def _execute_vps_provisioning(
                 if ok and created_vmid:
                     now_r_dt = datetime.datetime.utcnow()
                     test_exp_ready = (now_r_dt + datetime.timedelta(hours=1)).isoformat() if billing_type == "test_1h" else None
-                    hr_12_ready = (now_r_dt + datetime.timedelta(hours=12)).isoformat() if billing_type == "hourly" else None
+                    _up_h_bg = int(get_hourly_pricing_config()["upfront_hours"])
+                    hr_12_ready = (now_r_dt + datetime.timedelta(hours=_up_h_bg)).isoformat() if (billing_type == "hourly" and _up_h_bg > 0) else None
                     bg_c.execute(
                         "UPDATE servers SET vmid=?, provisioning_status='ready', power_state='on', updated_at=?, "
                         "test_expires_at=COALESCE(?, test_expires_at), min_delete_until=COALESCE(?, min_delete_until), last_billed_at=COALESCE(?, last_billed_at) WHERE id=?",
@@ -1046,7 +1090,7 @@ def _execute_vps_provisioning(
             except Exception as bg_ex:
                 logging.error(f"Background VM provisioning error for server {target_srv_id}: {bg_ex}")
 
-        threading.Thread(target=_bg_provision, args=(srv_id, tuple(esxi_row), primary_ip, gateway, netmask, ipv6, ipv6_gw, mac_addr, clean_name, root_password, cpus, ram_mb, disk_gb, chosen_vmdk), daemon=True).start()
+        threading.Thread(target=_bg_provision, args=(srv_id, tuple(esxi_row), primary_ip, gateway, netmask, ipv6, ipv6_gw, mac_addr, clean_name, root_password, cpus, ram_mb, disk_gb, chosen_vmdk, selected_pub_keys, clean_app), daemon=True).start()
 
     if pool_id:
         c.execute("UPDATE ip_pool SET is_allocated=1, server_id=? WHERE id=?", (srv_id, pool_id))
@@ -1069,7 +1113,7 @@ def _execute_traffic_recharge(c, server_id: int, add_amount: float) -> str:
     if btype == "hourly":
         return f"سرور ساعتی {srv_name} بدون محدودیت حجم است و نیازی به خرید بسته ترافیک ندارد."
     new_limit = (curr_limit or 0.0) + float(add_amount)
-    c.execute("UPDATE servers SET traffic_limit=? WHERE id=?", (new_limit, server_id))
+    c.execute("UPDATE servers SET traffic_limit=?, low_traffic_ticket_sent_at=NULL WHERE id=?", (new_limit, server_id))
     if is_suspended and susp_reason in ("", "traffic") and vmid and esxi_ip:
         esxi_manager.set_vnic_connection(esxi_ip, esxi_port, esxi_user, esxi_pass, vmid, connected=True)
         c.execute("UPDATE servers SET is_suspended=0, suspend_reason=NULL WHERE id=?", (server_id,))
@@ -1141,7 +1185,7 @@ def _execute_vps_upgrade(c, server_id: int, add_cpu: int, add_ram_gb: int, add_d
 
 
 def _execute_ip_service(c, server_id: int, op_type: str) -> str:
-    c.execute("SELECT id, name, ip, netmask, gateway, ipv6, ipv6_gateway, extra_ips, username, password FROM servers WHERE id=?", (server_id,))
+    c.execute("SELECT id, name, ip, netmask, gateway, ipv6, ipv6_gateway, extra_ips, username, password, COALESCE(rdns_ptr, '') FROM servers WHERE id=?", (server_id,))
     s_row = c.fetchone()
     if not s_row:
         return "سرور یافت نشد."
@@ -1226,12 +1270,15 @@ def decide_payment_request(req_id: int, action: str, actor_label: str, reject_re
                 cpn_note = f" [کد تخفیف {cpn_code} ثبت شد]"
 
         if rtype == "wallet_charge":
-            c.execute("UPDATE users SET wallet_balance = COALESCE(wallet_balance, 0) + ? WHERE id=?", (req_info["amount_toman"], req_info["user_id"]))
+            c.execute("UPDATE users SET wallet_balance = COALESCE(wallet_balance, 0) + ?, last_low_wallet_ticket_at=NULL WHERE id=?", (req_info["amount_toman"], req_info["user_id"]))
+            record_wallet_transaction(c, req_info["user_id"], int(req_info["amount_toman"]), "wallet_charge", f"شارژ کیف پول (تایید فیش #{req_id} توسط {actor_label})")
             sync_res = sync_user_servers_by_wallet(req_info["user_id"], c=c)
             extra_sync = f" ({sync_res['resumed']} سرور مسدودشده مجدداً متصل شد.)" if sync_res.get("resumed", 0) > 0 else ""
             fulfillment_note = f"کیف پول کاربر {req_info['username']} به مبلغ {req_info['amount_toman']:,} تومان شارژ شد.{extra_sync}"
         elif rtype == "buy_vps":
-            fulfillment_note = _execute_vps_provisioning(c, req_info["user_id"], req_info["username"], int(payload.get("plan_id", 1)), payload.get("vm_name", ""), payload.get("root_password", "Ubuntu@12345"), os_template_id=payload.get("os_template_id"), billing_type=payload.get("billing_type", "monthly")) + cpn_note
+            fulfillment_note = _execute_vps_provisioning(c, req_info["user_id"], req_info["username"], int(payload.get("plan_id", 1)), payload.get("vm_name", ""), payload.get("root_password", "Ubuntu@12345"), os_template_id=payload.get("os_template_id"), billing_type=payload.get("billing_type", "monthly"), ssh_key_ids=payload.get("ssh_key_ids"), app_slug=payload.get("app_slug")) + cpn_note
+        elif rtype == "convert_to_monthly":
+            fulfillment_note = _execute_convert_hourly_to_monthly(c, int(payload.get("server_id", 0)))
         elif rtype == "renew_vps":
             fulfillment_note = _execute_vps_renewal(c, int(payload.get("server_id", 0)), int(payload.get("months", 1)))
         elif rtype == "recharge_traffic":
@@ -1370,7 +1417,489 @@ def get_effective_addon_tariffs() -> dict:
     return {"addon_promo_active": promo_on, "addon_promo_label": promo_lbl, "cpu_base": cpu_b, "cpu_eff": cpu_e, "ram_base": ram_b, "ram_eff": ram_e, "disk_base": disk_b, "disk_eff": disk_e, "tb_base": tb_b, "tb_eff": tb_e, "ip_base": ip_b, "ip_eff": ip_e}
 
 
+
+
+ONE_CLICK_APPS = [
+    {"slug": "none", "name": "بدون نصب اضافه (سیستم‌عامل خام)", "desc": "فقط سیستم‌عامل انتخابی به همراه SSH و Netplan"},
+    {"slug": "docker", "name": "Docker + Docker Compose", "desc": "نصب آماده داکر و کامپوز برای اجرای کانتینرها"},
+    {"slug": "nginx", "name": "Nginx + Certbot SSL", "desc": "وب‌سرور پرسرعت Nginx به همراه ابزار دریافت SSL رایگان"},
+    {"slug": "nodejs", "name": "Node.js 20 LTS + PM2", "desc": "محیط اجرای جاوااسکریپت Node.js 20 و مدیر پردازش PM2"},
+    {"slug": "wireguard", "name": "WireGuard VPN Ready", "desc": "پیش‌نیازهای WireGuard و IP Forwarding فعال‌شده"},
+    {"slug": "lemp", "name": "LEMP Stack (Nginx + MariaDB + PHP)", "desc": "پشته کامل میزبانی سایت و اپلیکیشن PHP"},
+]
+
+WALLET_TX_LABELS_FA = {
+    "wallet_charge": "شارژ کیف پول",
+    "hourly_usage": "کسر هزینه ساعتی و ترافیک",
+    "vps_order": "خرید سرور مجازی",
+    "vps_renew": "تمدید ماهانه سرور",
+    "vps_upgrade": "ارتقای منابع سرور",
+    "traffic_recharge": "شارژ ترافیک اضافه",
+    "ip_service": "خدمات آی‌پی (تغییر / اضافه)",
+    "hourly_to_monthly": "تبدیل ساعتی به ماهانه",
+    "admin_adjust": "تغییر دستی موجودی توسط مدیریت",
+}
+
+
+def get_hourly_pricing_config() -> dict:
+    """Returns live admin-configurable hourly markup %, direct GiB price, and upfront rules."""
+    cfg = get_system_settings()
+    ad = get_effective_addon_tariffs()
+    try:
+        markup_pct = max(0.0, min(300.0, float(cfg.get("hourly_markup_percent", "20") or 20)))
+    except ValueError:
+        markup_pct = 20.0
+    mult = 1.0 + (markup_pct / 100.0)
+
+    raw_gib = str(cfg.get("hourly_traffic_gib_price", "") or "").strip()
+    gib_override = int(raw_gib) if raw_gib.isdigit() and int(raw_gib) > 0 else None
+    gib_auto = int(round((ad["tb_eff"] / 1000.0) * mult))
+    gib_eff = gib_override if gib_override is not None else max(1, gib_auto)
+
+    try:
+        upfront_hours = max(0, min(168, int(cfg.get("hourly_upfront_hours", "12") or 12)))
+    except ValueError:
+        upfront_hours = 12
+    try:
+        upfront_gib = max(0, min(500, int(cfg.get("hourly_upfront_gib", "10") or 10)))
+    except ValueError:
+        upfront_gib = 10
+
+    return {
+        "markup_percent": round(markup_pct, 2),
+        "markup_percent_display": int(markup_pct) if float(markup_pct).is_integer() else round(markup_pct, 1),
+        "markup_multiplier": mult,
+        "gib_price_override": gib_override,
+        "gib_price_auto": gib_auto,
+        "gib_price_eff": gib_eff,
+        "upfront_hours": upfront_hours,
+        "upfront_gib": upfront_gib,
+    }
+
+
+def record_wallet_transaction(
+    c,
+    user_id: int,
+    amount: int,
+    tx_type: str,
+    description: str,
+    server_id: int | None = None,
+    balance_after: int | None = None,
+    created_at: str | None = None,
+) -> None:
+    """Records a transparent entry in wallet_transactions whenever user wallet_balance changes."""
+    amt = int(amount or 0)
+    if amt == 0:
+        return
+    if balance_after is None:
+        row = c.execute("SELECT COALESCE(wallet_balance, 0) FROM users WHERE id=?", (int(user_id),)).fetchone()
+        balance_after = int(row[0] or 0) if row else 0
+    ts = created_at or datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    c.execute(
+        "INSERT INTO wallet_transactions (user_id, amount, balance_after, tx_type, server_id, description, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (int(user_id), amt, int(balance_after), tx_type, server_id, (description or "")[:400], ts),
+    )
+
+
+def create_system_alert_ticket(
+    c,
+    user_id: int,
+    username: str,
+    subject: str,
+    message: str,
+    server_id: int | None = None,
+    department: str = "billing",
+    priority: str = "high",
+    user_tg_chat_id: str | None = None,
+) -> int:
+    """Creates an automated warning ticket for a user (low wallet or low traffic) and notifies Telegram if set."""
+    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    c.execute(
+        """INSERT INTO web_tickets (
+            user_id, username, subject, message, admin_reply, status, department, priority, server_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'answered', ?, ?, ?, ?, ?)""",
+        (int(user_id), username, subject, message, message, department, priority, server_id, now_str, now_str),
+    )
+    tid = c.lastrowid
+    c.execute(
+        """INSERT INTO ticket_messages (
+            ticket_id, sender_role, sender_name, sender_badge, message, created_at
+        ) VALUES (?, 'admin', 'system_alert', 'سیستم هشدار هوشمند آیرون کور کلود', ?, ?)""",
+        (tid, message, now_str),
+    )
+    if user_tg_chat_id and str(user_tg_chat_id).strip() and str(user_tg_chat_id).strip() != "YOUR_CHAT_ID":
+        send_telegram_alert(str(user_tg_chat_id).strip(), f"🔔 *{subject}*\n(تیکت خودکار #{tid})\n\n{message}")
+    return tid
+
+
+def _format_duration_fa(hours_val: float) -> str:
+    if hours_val <= 0:
+        return "کمتر از ۱ ساعت (در آستانه اتمام)"
+    total_mins = int(round(hours_val * 60))
+    if total_mins < 60:
+        return f"حدود {max(1, total_mins)} دقیقه"
+    days, rem_h = divmod(int(hours_val), 24)
+    if days >= 365:
+        return "بیش از ۱ سال"
+    if days >= 30:
+        months, rem_d = divmod(days, 30)
+        return f"حدود {months} ماه و {rem_d} روز" if rem_d else f"حدود {months} ماه"
+    if days >= 1:
+        return f"حدود {days} روز و {rem_h} ساعت" if rem_h else f"حدود {days} روز"
+    return f"حدود {int(hours_val)} ساعت و {total_mins % 60} دقیقه" if (total_mins % 60) else f"حدود {int(hours_val)} ساعت"
+
+
+def compute_server_traffic_rate_gib_per_hour(c, server_id: int, now_dt: datetime.datetime | None = None) -> float:
+    """
+    Calculates traffic consumption velocity (GiB/hour) from `traffic_samples` using the best available window:
+    prefers last 24h (if span >= 10 minutes), falls back to last 7 days, then all samples.
+    """
+    now_dt = now_dt or datetime.datetime.utcnow()
+    rows = c.execute(
+        "SELECT created_at, usage_gib FROM traffic_samples WHERE server_id=? ORDER BY id DESC LIMIT 1200",
+        (int(server_id),),
+    ).fetchall()
+    if len(rows) < 2:
+        return 0.0
+
+    parsed = []
+    for ts_s, val in reversed(rows):
+        try:
+            dt = datetime.datetime.fromisoformat(str(ts_s).replace("Z", ""))
+            parsed.append((dt, float(val or 0.0)))
+        except Exception:
+            continue
+    if len(parsed) < 2:
+        return 0.0
+
+    for window_hours in (24, 168, 720):
+        cutoff = now_dt - datetime.timedelta(hours=window_hours)
+        win = [p for p in parsed if p[0] >= cutoff]
+        if len(win) >= 2:
+            span_h = (win[-1][0] - win[0][0]).total_seconds() / 3600.0
+            if span_h >= (1.0 / 12.0):  # at least 5 minutes span
+                delta = 0.0
+                for i in range(1, len(win)):
+                    diff = win[i][1] - win[i - 1][1]
+                    if diff > 0:
+                        delta += diff
+                if delta > 0:
+                    return round(delta / span_h, 6)
+    # Final fallback across entire parsed list
+    span_h = (parsed[-1][0] - parsed[0][0]).total_seconds() / 3600.0
+    if span_h <= 0:
+        return 0.0
+    delta = sum(max(0.0, parsed[i][1] - parsed[i - 1][1]) for i in range(1, len(parsed)))
+    return round(delta / span_h, 6) if delta > 0 else 0.0
+
+
+def estimate_server_depletion_info(
+    c,
+    server_id: int,
+    billing_type: str,
+    traffic_limit: float,
+    traffic_usage: float,
+    wallet_balance: int = 0,
+    hourly_rate_toman: int = 0,
+    total_user_hourly_burn_toman: float | None = None,
+    hourly_cfg: dict | None = None,
+    now_dt: datetime.datetime | None = None,
+) -> dict:
+    """
+    Returns traffic depletion ETA for monthly/limited servers, OR wallet depletion ETA for hourly servers.
+    """
+    now_dt = now_dt or datetime.datetime.utcnow()
+    gib_per_hour = compute_server_traffic_rate_gib_per_hour(c, server_id, now_dt=now_dt)
+    gib_per_day = round(gib_per_hour * 24.0, 2)
+
+    if billing_type == "hourly":
+        hcfg = hourly_cfg or get_hourly_pricing_config()
+        traffic_toman_per_hour = gib_per_hour * float(hcfg["gib_price_eff"])
+        server_burn_per_hour = float(hourly_rate_toman or 0) + traffic_toman_per_hour
+        eff_burn = float(total_user_hourly_burn_toman) if (total_user_hourly_burn_toman is not None and total_user_hourly_burn_toman > 0) else server_burn_per_hour
+        if wallet_balance <= 0:
+            return {
+                "kind": "wallet", "gib_per_hour": round(gib_per_hour, 4), "gib_per_day": gib_per_day,
+                "toman_per_hour": int(round(server_burn_per_hour)), "hours_left": 0.0,
+                "label": "کیف پول خالی یا منفی است (نیازمند شارژ فوری)", "eta_date": "هم‌اکنون",
+                "level": "danger",
+            }
+        if eff_burn <= 0:
+            return {
+                "kind": "wallet", "gib_per_hour": round(gib_per_hour, 4), "gib_per_day": gib_per_day,
+                "toman_per_hour": 0, "hours_left": None,
+                "label": "در حال جمع‌آوری الگوی مصرف...", "eta_date": "", "level": "info",
+            }
+        hours_left = wallet_balance / eff_burn
+        eta_dt = now_dt + datetime.timedelta(hours=min(hours_left, 24 * 365 * 5))
+        eta_jalali = f"{to_jalali_str(eta_dt.strftime('%Y-%m-%d'))} ساعت {eta_dt.strftime('%H:%M')} UTC"
+        lvl = "danger" if hours_left <= 6 else ("warning" if hours_left <= 24 else "success")
+        return {
+            "kind": "wallet",
+            "gib_per_hour": round(gib_per_hour, 4),
+            "gib_per_day": gib_per_day,
+            "toman_per_hour": int(round(server_burn_per_hour)),
+            "total_burn_per_hour": int(round(eff_burn)),
+            "hours_left": round(hours_left, 2),
+            "label": f"تخمین صفر شدن کیف پول: {_format_duration_fa(hours_left)} دیگر",
+            "eta_date": eta_jalali,
+            "level": lvl,
+        }
+
+    # Monthly / limited server: traffic depletion estimate
+    lim = float(traffic_limit or 0.0)
+    usg = float(traffic_usage or 0.0)
+    rem = max(0.0, lim - usg)
+    if lim <= 0:
+        return {"kind": "traffic", "gib_per_hour": round(gib_per_hour, 4), "gib_per_day": gib_per_day, "hours_left": None, "label": "حجم نامحدود", "eta_date": "", "level": "info"}
+    if rem <= 0:
+        return {"kind": "traffic", "gib_per_hour": round(gib_per_hour, 4), "gib_per_day": gib_per_day, "hours_left": 0.0, "label": "حجم ترافیک به پایان رسیده است", "eta_date": "اتمام یافته", "level": "danger"}
+    if gib_per_hour <= 0.0005:
+        return {"kind": "traffic", "gib_per_hour": round(gib_per_hour, 4), "gib_per_day": gib_per_day, "hours_left": None, "label": "مصرف بسیار کم (پایدار)", "eta_date": "", "level": "success"}
+
+    hours_left = rem / gib_per_hour
+    eta_dt = now_dt + datetime.timedelta(hours=min(hours_left, 24 * 365 * 5))
+    eta_jalali = to_jalali_str(eta_dt.strftime("%Y-%m-%d"))
+    lvl = "danger" if hours_left <= 24 else ("warning" if hours_left <= 72 else "success")
+    return {
+        "kind": "traffic",
+        "gib_per_hour": round(gib_per_hour, 4),
+        "gib_per_day": gib_per_day,
+        "hours_left": round(hours_left, 2),
+        "label": f"تخمین اتمام حجم: {_format_duration_fa(hours_left)} دیگر (میانگین {gib_per_day:.1f} GiB/روز)",
+        "eta_date": eta_jalali,
+        "level": lvl,
+    }
+
+
+def compute_user_wallet_runway(c, user_id: int, wallet_balance: int, hourly_cfg: dict | None = None, now_dt: datetime.datetime | None = None) -> dict:
+    """Computes combined hourly burn rate (base + live traffic rate) across all active hourly servers of a user."""
+    now_dt = now_dt or datetime.datetime.utcnow()
+    hcfg = hourly_cfg or get_hourly_pricing_config()
+    rows = c.execute(
+        """SELECT s.id, COALESCE(s.hourly_rate_toman, 0), COALESCE(s.monthly_price, 1190000)
+           FROM servers s
+           JOIN user_servers us ON s.id = us.server_id
+           WHERE us.user_id=? AND COALESCE(s.active, 1)=1
+             AND COALESCE(s.billing_type, 'monthly')='hourly'
+             AND COALESCE(s.is_suspended, 0)=0""",
+        (int(user_id),),
+    ).fetchall()
+    if not rows:
+        return {"has_hourly": False, "burn_per_hour": 0.0, "hours_left": None, "label": "", "eta_date": "", "level": "info"}
+
+    total_burn = 0.0
+    for sid, h_rate, m_price in rows:
+        base_hr = float(h_rate or round(((m_price or 1190000) / 720.0) * hcfg["markup_multiplier"]))
+        tr_rate = compute_server_traffic_rate_gib_per_hour(c, sid, now_dt=now_dt) * float(hcfg["gib_price_eff"])
+        total_burn += base_hr + tr_rate
+
+    if wallet_balance <= 0:
+        return {"has_hourly": True, "burn_per_hour": round(total_burn, 1), "hours_left": 0.0, "label": "اعتبار کیف پول به پایان رسیده است", "eta_date": "هم‌اکنون", "level": "danger"}
+    if total_burn <= 0:
+        return {"has_hourly": True, "burn_per_hour": 0.0, "hours_left": None, "label": "فعال", "eta_date": "", "level": "success"}
+
+    hours_left = wallet_balance / total_burn
+    eta_dt = now_dt + datetime.timedelta(hours=min(hours_left, 24 * 365 * 5))
+    eta_jalali = f"{to_jalali_str(eta_dt.strftime('%Y-%m-%d'))} - {eta_dt.strftime('%H:%M')} UTC"
+    lvl = "danger" if hours_left <= 6 else ("warning" if hours_left <= 24 else "success")
+    return {
+        "has_hourly": True,
+        "burn_per_hour": round(total_burn, 1),
+        "hours_left": round(hours_left, 2),
+        "label": f"{_format_duration_fa(hours_left)} باقی‌مانده",
+        "eta_date": eta_jalali,
+        "level": lvl,
+    }
+
+
+def check_and_send_smart_alert_tickets(c, now_dt: datetime.datetime | None = None) -> dict:
+    """
+    Smart automated alert tickets (rate-limited to avoid spam):
+    1. Low wallet warning ticket for users with active hourly servers (when balance <= threshold OR runway <= alert_hours).
+    2. Low traffic warning ticket for active monthly servers when usage >= low_traffic_alert_pct (default 85%).
+    """
+    now_dt = now_dt or datetime.datetime.utcnow()
+    now_iso = now_dt.isoformat()
+    cfg = get_system_settings()
+    hcfg = get_hourly_pricing_config()
+    try:
+        alert_hours = max(1.0, float(cfg.get("low_wallet_alert_hours", "6") or 6))
+    except ValueError:
+        alert_hours = 6.0
+    try:
+        alert_toman = max(0, int(cfg.get("low_wallet_alert_toman", "20000") or 20000))
+    except ValueError:
+        alert_toman = 20000
+    try:
+        alert_tr_pct = max(50.0, min(99.0, float(cfg.get("low_traffic_alert_pct", "85") or 85)))
+    except ValueError:
+        alert_tr_pct = 85.0
+
+    sent = {"low_wallet_tickets": 0, "low_traffic_tickets": 0}
+
+    # 1. Low wallet check for users with active hourly servers
+    hourly_users = c.execute(
+        """SELECT DISTINCT u.id, u.username, COALESCE(u.wallet_balance, 0), u.telegram_chat_id, u.last_low_wallet_ticket_at
+           FROM users u
+           JOIN user_servers us ON u.id = us.user_id
+           JOIN servers s ON us.server_id = s.id
+           WHERE COALESCE(s.active, 1)=1 AND COALESCE(s.billing_type, 'monthly')='hourly'
+             AND COALESCE(s.is_suspended, 0)=0 AND COALESCE(u.wallet_balance, 0) > 0"""
+    ).fetchall()
+    for uid, uname, wbal, tg_cid, last_sent in hourly_users:
+        runway = compute_user_wallet_runway(c, uid, int(wbal), hourly_cfg=hcfg, now_dt=now_dt)
+        low_by_money = (alert_toman > 0 and int(wbal) <= alert_toman)
+        low_by_time = (runway["hours_left"] is not None and runway["hours_left"] <= alert_hours)
+        if not (low_by_money or low_by_time):
+            continue
+        if last_sent:
+            try:
+                if (now_dt - datetime.datetime.fromisoformat(last_sent)).total_seconds() < 86400:
+                    continue
+            except Exception:
+                pass
+        msg = (
+            f"سلام {uname} عزیز؛\n"
+            f"موجودی کیف پول شما به {int(wbal):,} تومان کاهش یافته است.\n"
+            f"با توجه به نرخ مصرف فعلی سرورهای ساعتی شما ({int(round(runway['burn_per_hour'])):,} تومان در ساعت)، "
+            f"اعتبار فعلی شما {runway['label']} دوام خواهد داشت.\n\n"
+            f"⚠️ توجه: در صورت صفر یا منفی شدن موجودی کیف پول، شبکه تمام سرورهای شما به‌صورت خودکار مسدود می‌شود. "
+            f"لطفاً پیش از اتمام اعتبار از بخش «شارژ کیف پول» اقدام نمایید."
+        )
+        create_system_alert_ticket(
+            c, uid, uname, "⚠️ هشدار کاهش موجودی کیف پول (پیش از تعلیق سرورها)", msg,
+            department="billing", priority="high", user_tg_chat_id=tg_cid,
+        )
+        c.execute("UPDATE users SET last_low_wallet_ticket_at=? WHERE id=?", (now_iso, uid))
+        sent["low_wallet_tickets"] += 1
+
+    # 2. Low traffic check for monthly/limited active servers
+    lim_servers = c.execute(
+        """SELECT s.id, s.name, s.ip, COALESCE(s.traffic_limit, 0), COALESCE(s.traffic_usage, 0), s.low_traffic_ticket_sent_at
+           FROM servers s
+           WHERE COALESCE(s.active, 1)=1 AND COALESCE(s.billing_type, 'monthly')='monthly'
+             AND COALESCE(s.is_suspended, 0)=0 AND COALESCE(s.traffic_limit, 0) > 0"""
+    ).fetchall()
+    for sid, sname, sip, tlim, tusg, last_tr_sent in lim_servers:
+        pct = (float(tusg) / float(tlim)) * 100.0 if float(tlim) > 0 else 0.0
+        if pct < alert_tr_pct:
+            continue
+        if last_tr_sent:
+            try:
+                if (now_dt - datetime.datetime.fromisoformat(last_tr_sent)).total_seconds() < 86400:
+                    continue
+            except Exception:
+                pass
+        owner_row = c.execute(
+            "SELECT u.id, u.username, u.telegram_chat_id FROM users u JOIN user_servers us ON u.id=us.user_id WHERE us.server_id=? LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if not owner_row:
+            continue
+        uid, uname, tg_cid = owner_row
+        rem_gib = max(0.0, float(tlim) - float(tusg))
+        est = estimate_server_depletion_info(c, sid, "monthly", float(tlim), float(tusg), now_dt=now_dt)
+        msg = (
+            f"سلام {uname} عزیز؛\n"
+            f"بیش از {pct:.1f}٪ از حجم ترافیک ماهانه سرور «{sname}» ({sip}) مصرف شده است.\n"
+            f"• مصرف فعلی: {float(tusg):.2f} GiB از {float(tlim):.0f} GiB\n"
+            f"• حجم باقی‌مانده: {rem_gib:.2f} GiB\n"
+            f"• وضعیت پیش‌بینی: {est['label']}\n\n"
+            f"برای جلوگیری از قطع خودکار شبکه سرور پس از اتمام حجم، از داشبورد روی گزینه «شارژ حجم» اقدام نمایید."
+        )
+        create_system_alert_ticket(
+            c, uid, uname, f"⚠️ هشدار کمبود حجم ترافیک سرور {sname}", msg,
+            server_id=sid, department="technical", priority="high", user_tg_chat_id=tg_cid,
+        )
+        c.execute("UPDATE servers SET low_traffic_ticket_sent_at=? WHERE id=?", (now_iso, sid))
+        sent["low_traffic_tickets"] += 1
+
+    return sent
+
+
+def _execute_convert_hourly_to_monthly(c, server_id: int) -> str:
+    """Converts an active hourly server to a monthly plan while preserving VM, data, and IP."""
+    row = c.execute(
+        """SELECT s.id, s.name, s.ip, s.cpus, s.ram_mb, s.disk_gb, COALESCE(s.monthly_price, 0),
+                  COALESCE(s.is_suspended, 0), COALESCE(s.suspend_reason, ''), s.vmid, s.esxi_host_id,
+                  h.ip, h.port, h.username, h.password
+           FROM servers s LEFT JOIN esxi_hosts h ON s.esxi_host_id = h.id WHERE s.id=?""",
+        (int(server_id),),
+    ).fetchone()
+    if not row:
+        return "سرور مورد نظر یافت نشد."
+    sid, sname, sip, cpus, ram_mb, disk_gb, m_price, is_susp, susp_reason, vmid, host_id, esxi_ip, esxi_port, esxi_u, esxi_p = row
+    ram_gb = max(1, int(round((ram_mb or 2048) / 1024.0)))
+    plan_row = c.execute(
+        "SELECT name_fa, traffic_gib, CASE WHEN COALESCE(promo_active, 0)=1 AND promo_price_toman IS NOT NULL AND promo_price_toman > 0 AND promo_price_toman < price_toman THEN promo_price_toman ELSE price_toman END "
+        "FROM vps_plans WHERE cpus=? AND ram_gb=? ORDER BY id ASC LIMIT 1",
+        (int(cpus or 1), ram_gb),
+    ).fetchone()
+    if not plan_row:
+        plan_row = c.execute(
+            "SELECT name_fa, traffic_gib, CASE WHEN COALESCE(promo_active, 0)=1 AND promo_price_toman IS NOT NULL AND promo_price_toman > 0 AND promo_price_toman < price_toman THEN promo_price_toman ELSE price_toman END "
+            "FROM vps_plans ORDER BY ABS(price_toman - ?) ASC LIMIT 1",
+            (int(m_price or 1190000),),
+        ).fetchone()
+    plan_name_fa = plan_row[0] if plan_row else "سرویس ماهانه"
+    new_traffic_limit = float(plan_row[1]) if plan_row else 1000.0
+    eff_monthly_price = int(plan_row[2]) if plan_row else (int(m_price) or 1190000)
+
+    now_dt = datetime.datetime.utcnow()
+    new_exp = (now_dt + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    c.execute(
+        """UPDATE servers
+           SET billing_type='monthly', plan_name=?, traffic_limit=?, monthly_price=?,
+               hourly_rate_toman=0, expires_at=?, min_delete_until=NULL,
+               last_billed_at=NULL, expiry_warned_at=NULL, post_expiry_notified=0,
+               low_traffic_ticket_sent_at=NULL, updated_at=?
+           WHERE id=?""",
+        (plan_name_fa, new_traffic_limit, eff_monthly_price, new_exp, now_dt.isoformat(), sid),
+    )
+    if is_susp and susp_reason in ("", "wallet") and host_id and vmid and esxi_ip:
+        get_hypervisor_adapter(host=esxi_ip, port=esxi_port, username=esxi_u, password=esxi_p).set_vnic_connection(vmid, connected=True)
+        c.execute("UPDATE servers SET is_suspended=0, suspend_reason=NULL WHERE id=?", (sid,))
+    c.execute(
+        "INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'info', ?, ?)",
+        (sid, f"سرور ساعتی {sname} ({sip}) با حفظ IP و اطلاعات به پلن ماهانه ({plan_name_fa} — سقف {new_traffic_limit:.0f} GiB تا {new_exp}) تبدیل شد.", now_dt.isoformat()),
+    )
+    invalidate_servers_cache()
+    return f"سرور {sname} با حفظ کامل IP ({sip}) و اطلاعات به پلن ماهانه «{plan_name_fa}» (سقف {new_traffic_limit:.0f} GiB تا تاریخ {new_exp}) تبدیل شد."
+
+
+def get_user_ssh_keys(user_id: int) -> list[dict]:
+    conn = get_db_connection()
+    rows = conn.cursor().execute(
+        "SELECT id, label, public_key, fingerprint, created_at FROM user_ssh_keys WHERE user_id=? ORDER BY id DESC",
+        (int(user_id),),
+    ).fetchall()
+    conn.close()
+    return [{"id": r[0], "label": r[1], "public_key": r[2], "fingerprint": r[3] or "", "created_at": r[4]} for r in rows]
+
+
+def get_user_wallet_ledger(user_id: int, limit: int = 50) -> list[dict]:
+    conn = get_db_connection()
+    rows = conn.cursor().execute(
+        """SELECT wt.id, wt.amount, wt.balance_after, wt.tx_type, wt.server_id, wt.description, wt.created_at, s.name
+           FROM wallet_transactions wt LEFT JOIN servers s ON wt.server_id = s.id
+           WHERE wt.user_id=? ORDER BY wt.id DESC LIMIT ?""",
+        (int(user_id), int(limit)),
+    ).fetchall()
+    conn.close()
+    return [
+        {
+            "id": r[0], "amount": int(r[1] or 0), "balance_after": int(r[2] or 0),
+            "tx_type": r[3], "tx_label": WALLET_TX_LABELS_FA.get(r[3], r[3]),
+            "server_id": r[4], "description": r[5] or "", "created_at": r[6], "server_name": r[7] or "",
+        }
+        for r in rows
+    ]
+
+
 def get_active_plans():
+    _hcfg = get_hourly_pricing_config()
     conn = get_db_connection()
     c = conn.cursor()
     c.execute("SELECT id, code, name_fa, name_en, cpus, ram_gb, disk_gb, traffic_gib, price_toman, badge, active, promo_price_toman, COALESCE(promo_label, 'تخفیف بلک فرایدی'), COALESCE(promo_active, 0) FROM vps_plans WHERE active=1 ORDER BY price_toman ASC")
@@ -1380,7 +1909,7 @@ def get_active_plans():
         p_price = int(r[11]) if r[11] is not None and str(r[11]).strip() != "" else None
         p_active = bool(r[13]) and p_price is not None and 0 < p_price < orig_p
         eff_p = p_price if p_active else orig_p
-        plans.append({"id": r[0], "code": r[1], "name_fa": r[2], "name_en": r[3], "cpus": r[4], "ram_gb": r[5], "disk_gb": r[6], "traffic_gib": r[7], "price_toman": orig_p, "badge": r[9], "active": bool(r[10]), "promo_price_toman": p_price, "promo_label": r[12] or "تخفیف بلک فرایدی", "promo_active": p_active, "effective_price": eff_p, "discount_pct": int(round((1 - (eff_p / orig_p)) * 100)) if (p_active and orig_p > 0) else 0, "hourly_price": int(round((eff_p / 720.0) * 1.20))})
+        plans.append({"id": r[0], "code": r[1], "name_fa": r[2], "name_en": r[3], "cpus": r[4], "ram_gb": r[5], "disk_gb": r[6], "traffic_gib": r[7], "price_toman": orig_p, "badge": r[9], "active": bool(r[10]), "promo_price_toman": p_price, "promo_label": r[12] or "تخفیف بلک فرایدی", "promo_active": p_active, "effective_price": eff_p, "discount_pct": int(round((1 - (eff_p / orig_p)) * 100)) if (p_active and orig_p > 0) else 0, "hourly_price": int(round((eff_p / 720.0) * _hcfg["markup_multiplier"]))})
     conn.close()
     return plans
 
@@ -1452,7 +1981,7 @@ def landing():
     plans = get_active_plans()
     cap_snap = get_capacity_snapshot(plans=plans)
     attach_stock_to_plans(plans, cap_snap)
-    return render_template("landing.html", plans=plans, capacity_snap=cap_snap, addon_tariffs=get_effective_addon_tariffs(), logged_in=("user_id" in session), username=session.get("username", ""))
+    return render_template("landing.html", plans=plans, capacity_snap=cap_snap, addon_tariffs=get_effective_addon_tariffs(), hourly_cfg=get_hourly_pricing_config(), logged_in=("user_id" in session), username=session.get("username", ""))
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -1715,7 +2244,43 @@ def profile():
     c.execute("SELECT telegram_chat_id FROM users WHERE id=?", (session["user_id"],))
     row = c.fetchone()
     conn.close()
-    return render_template("profile.html", telegram_chat_id=(row[0] if row and row[0] else ""))
+    return render_template(
+        "profile.html",
+        telegram_chat_id=(row[0] if row and row[0] else ""),
+        ssh_keys=get_user_ssh_keys(session["user_id"]),
+        msg=request.args.get("msg"),
+        err=request.args.get("err"),
+    )
+
+
+@app.route("/profile/ssh_keys", methods=["POST"])
+@login_required
+def add_ssh_key_action():
+    label = (request.form.get("label") or "").strip()[:80]
+    pub_key = (request.form.get("public_key") or "").strip().replace("\r", "").replace("\n", "")
+    if not label or len(label) < 2:
+        return redirect(url_for("profile", err="لطفاً یک نام برای کلید SSH وارد کنید."))
+    if not pub_key.startswith(("ssh-rsa ", "ssh-ed25519 ", "ecdsa-sha2-")) or len(pub_key) < 40 or len(pub_key) > 4096:
+        return redirect(url_for("profile", err="فرمت کلید عمومی SSH معتبر نیست (باید با ssh-ed25519 یا ssh-rsa شروع شود)."))
+    fp = "SHA256:" + hashlib.sha256(pub_key.encode("utf-8")).hexdigest()[:24]
+    conn = get_db_connection()
+    conn.cursor().execute(
+        "INSERT INTO user_ssh_keys (user_id, label, public_key, fingerprint, created_at) VALUES (?, ?, ?, ?, ?)",
+        (session["user_id"], label, pub_key, fp, datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")),
+    )
+    conn.commit()
+    conn.close()
+    return redirect(url_for("profile", msg=f"کلید SSH «{label}» با موفقیت ذخیره شد."))
+
+
+@app.route("/profile/ssh_keys/<int:key_id>/delete", methods=["POST"])
+@login_required
+def delete_ssh_key_action(key_id):
+    conn = get_db_connection()
+    conn.cursor().execute("DELETE FROM user_ssh_keys WHERE id=? AND user_id=?", (int(key_id), session["user_id"]))
+    conn.commit()
+    conn.close()
+    return redirect(url_for("profile", msg="کلید SSH حذف شد."))
 
 
 @app.route("/dashboard")
@@ -1736,10 +2301,43 @@ def dashboard():
     servers = c.fetchall()
     c.execute("SELECT id, title, amount_toman, status, reject_reason, fulfillment_note, created_at FROM payment_requests WHERE user_id=? ORDER BY id DESC LIMIT 8", (session["user_id"],))
     my_requests = [{"id": r[0], "title": r[1], "amount_toman": r[2], "status": r[3], "reject_reason": r[4], "fulfillment_note": r[5], "created_at": r[6]} for r in c.fetchall()]
+    u_bal_row = c.execute("SELECT COALESCE(wallet_balance, 0) FROM users WHERE id=?", (session["user_id"],)).fetchone()
+    u_wallet_bal = int(u_bal_row[0] or 0) if u_bal_row else 0
+    hourly_cfg = get_hourly_pricing_config()
+    now_dt_d = datetime.datetime.utcnow()
+    wallet_runway = compute_user_wallet_runway(c, session["user_id"], u_wallet_bal, hourly_cfg=hourly_cfg, now_dt=now_dt_d)
+    server_estimates = {}
+    for s in servers:
+        s_id = s[0]
+        s_lim = float(s[3] or 0.0)
+        s_usg = float(s[4] or 0.0)
+        s_btype = (s[18] if len(s) > 18 else "monthly") or "monthly"
+        s_hr_rate = int(s[19] or 0) if len(s) > 19 else 0
+        # For admin viewing another user's hourly server, use that server's owner wallet balance
+        eff_wbal = u_wallet_bal
+        eff_burn = wallet_runway["burn_per_hour"] if wallet_runway["has_hourly"] else None
+        if s_btype == "hourly" and session["role"] in ["admin", "owner"]:
+            ow = c.execute("SELECT u.id, COALESCE(u.wallet_balance, 0) FROM users u JOIN user_servers us ON u.id=us.user_id WHERE us.server_id=? LIMIT 1", (s_id,)).fetchone()
+            if ow:
+                eff_wbal = int(ow[1] or 0)
+                ow_rw = compute_user_wallet_runway(c, int(ow[0]), eff_wbal, hourly_cfg=hourly_cfg, now_dt=now_dt_d)
+                eff_burn = ow_rw["burn_per_hour"] if ow_rw["has_hourly"] else None
+        server_estimates[s_id] = estimate_server_depletion_info(
+            c, s_id, s_btype, s_lim, s_usg,
+            wallet_balance=eff_wbal, hourly_rate_toman=s_hr_rate,
+            total_user_hourly_burn_toman=eff_burn, hourly_cfg=hourly_cfg, now_dt=now_dt_d,
+        )
     conn.close()
     plans = get_active_plans()
     attach_stock_to_plans(plans, get_capacity_snapshot(plans=plans))
-    return render_template("dashboard.html", servers=servers, plans=plans, os_templates=get_active_os_templates(), today_str=datetime.datetime.utcnow().strftime("%Y-%m-%d"), now_utc_iso=datetime.datetime.utcnow().isoformat(), addon_tariffs=get_effective_addon_tariffs(), my_requests=my_requests, role=session["role"], time_left=time_left, is_trial=is_trial)
+    return render_template(
+        "dashboard.html", servers=servers, plans=plans, os_templates=get_active_os_templates(),
+        one_click_apps=ONE_CLICK_APPS, hourly_cfg=hourly_cfg,
+        server_estimates=server_estimates, wallet_runway=wallet_runway,
+        today_str=now_dt_d.strftime("%Y-%m-%d"), now_utc_iso=now_dt_d.isoformat(),
+        addon_tariffs=get_effective_addon_tariffs(), my_requests=my_requests,
+        role=session["role"], time_left=time_left, is_trial=is_trial,
+    )
 
 
 @app.route("/wallet", methods=["GET", "POST"])
@@ -1776,7 +2374,14 @@ def wallet_page():
     c.execute("SELECT id, request_type, title, amount_toman, receipt_filename, tracking_note, status, reject_reason, decided_at, fulfillment_note, created_at FROM payment_requests WHERE user_id=? ORDER BY id DESC LIMIT 20", (session["user_id"],))
     history = [{"id": r[0], "request_type": r[1], "title": r[2], "amount_toman": r[3], "receipt_filename": r[4], "tracking_note": r[5], "status": r[6], "reject_reason": r[7], "decided_at": r[8], "fulfillment_note": r[9], "created_at": r[10]} for r in c.fetchall()]
     conn.close()
-    return render_template("wallet.html", wallet_balance=balance, message=msg, error_msg=error_msg, history=history)
+    conn_rw = get_db_connection()
+    w_runway = compute_user_wallet_runway(conn_rw.cursor(), session["user_id"], balance)
+    conn_rw.close()
+    return render_template(
+        "wallet.html", wallet_balance=balance, message=msg, error_msg=error_msg,
+        history=history, wallet_ledger=get_user_wallet_ledger(session["user_id"], limit=60),
+        wallet_runway=w_runway,
+    )
 
 
 @app.route("/order_vps", methods=["GET", "POST"])
@@ -1836,11 +2441,11 @@ def order_vps_page():
             elif billing_type == "hourly":
                 if request.form.get("hourly_confirm") != "1":
                     conn.close()
-                    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg="لطفاً تاییدیه شرایط سرور ساعتی را تیک بزنید.")
-                _ad_ord = get_effective_addon_tariffs()
-                hr_base = int(round((price_toman / 720.0) * 1.20))
-                gib_10_cost = int(round(10.0 * ((_ad_ord["tb_eff"] / 1000.0) * 1.20)))
-                charge_now = (12 * hr_base) + gib_10_cost
+                    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), hourly_cfg=get_hourly_pricing_config(), user_ssh_keys=get_user_ssh_keys(session["user_id"]), one_click_apps=ONE_CLICK_APPS, selected_code=selected_code, store_mode=store_mode, error_msg="لطفاً تاییدیه شرایط سرور ساعتی را تیک بزنید.")
+                _hcfg_ord = get_hourly_pricing_config()
+                hr_base = int(round((price_toman / 720.0) * _hcfg_ord["markup_multiplier"]))
+                gib_upfront_cost = int(round(float(_hcfg_ord["upfront_gib"]) * float(_hcfg_ord["gib_price_eff"])))
+                charge_now = (int(_hcfg_ord["upfront_hours"]) * hr_base) + gib_upfront_cost
                 order_label = f"{p_name_fa} (ساعتی نامحدود)"
             else:
                 charge_now, order_label = price_toman, p_name_fa
@@ -1849,7 +2454,7 @@ def order_vps_page():
                     ok_cpn, final_cpn_amt, disc_cpn_amt, msg_cpn = evaluate_coupon(c, coupon_code, charge_now, "server", consume=(pay_method == "wallet"))
                     if not ok_cpn:
                         conn.close()
-                        return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=msg_cpn)
+                        return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), hourly_cfg=get_hourly_pricing_config(), user_ssh_keys=get_user_ssh_keys(session["user_id"]), one_click_apps=ONE_CLICK_APPS, selected_code=selected_code, store_mode=store_mode, error_msg=msg_cpn)
                     charge_now = final_cpn_amt
                     if disc_cpn_amt > 0:
                         order_label = f"{order_label} [کد تخفیف: {coupon_code}]"
@@ -1865,8 +2470,11 @@ def order_vps_page():
                         error_msg = f"موجودی کیف پول کافی نیست. برای خرید سرور ساعتی علاوه بر پیش‌پرداخت ({charge_now:,} تومان)، باید حداقل ۱,۰۰۰ تومان اعتبار مثبت در کیف پول باقی بماند تا شبکه سرور متصل بماند (حداقل موجودی مورد نیاز: {min_required:,} تومان)."
                     else:
                         error_msg = f"موجودی کیف پول شما ({charge_now:,} تومان) کافی نیست."
-                    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg)
-                _execute_vps_provisioning(c, session["user_id"], session.get("username", "user"), plan_id, clean_name, root_password, os_template_id=os_template_id, billing_type=billing_type)
+                    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), hourly_cfg=get_hourly_pricing_config(), user_ssh_keys=get_user_ssh_keys(session["user_id"]), one_click_apps=ONE_CLICK_APPS, selected_code=selected_code, store_mode=store_mode, error_msg=error_msg)
+                sel_ssh_keys = [k for k in request.form.getlist("ssh_key_ids") if str(k).isdigit()]
+                sel_app_slug = (request.form.get("app_slug") or "none").strip().lower()
+                _execute_vps_provisioning(c, session["user_id"], session.get("username", "user"), plan_id, clean_name, root_password, os_template_id=os_template_id, billing_type=billing_type, ssh_key_ids=sel_ssh_keys, app_slug=sel_app_slug)
+                record_wallet_transaction(c, session["user_id"], -int(charge_now), "vps_order", f"خرید {order_label} ({clean_name})")
                 conn.commit()
                 conn.close()
                 return redirect(url_for("dashboard"))
@@ -1878,7 +2486,9 @@ def order_vps_page():
                 else:
                     now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
                     title = f"خرید {order_label} ({clean_name})"
-                    payload = json.dumps({"plan_id": plan_id, "vm_name": clean_name, "root_password": root_password, "os_template_id": os_template_id, "billing_type": billing_type, "coupon_code": coupon_code})
+                    sel_ssh_keys = [k for k in request.form.getlist("ssh_key_ids") if str(k).isdigit()]
+                    sel_app_slug = (request.form.get("app_slug") or "none").strip().lower()
+                    payload = json.dumps({"plan_id": plan_id, "vm_name": clean_name, "root_password": root_password, "os_template_id": os_template_id, "billing_type": billing_type, "coupon_code": coupon_code, "ssh_key_ids": sel_ssh_keys, "app_slug": sel_app_slug})
                     c.execute("INSERT INTO payment_requests (user_id, username, request_type, title, amount_toman, receipt_filename, tracking_note, payload_json, status, created_at) VALUES (?, ?, 'buy_vps', ?, ?, ?, ?, ?, 'pending', ?)", (session["user_id"], session.get("username", "user"), title, charge_now, file_or_err, tracking_note, payload, now_str))
                     req_id = c.lastrowid
                     conn.commit()
@@ -1886,7 +2496,7 @@ def order_vps_page():
                     notify_admin_new_receipt(req_id, session.get("username", "user"), title, charge_now, tracking_note, file_or_err)
                     success_msg = f"سفارش {p_name_fa} و فیش واریزی (#{req_id}) ثبت شد."
 
-    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), selected_code=selected_code, store_mode=store_mode, error_msg=error_msg, success_msg=success_msg)
+    return render_template("order_vps.html", plans=plans, capacity_snap=cap_snap, os_templates=os_templates, addon_tariffs=get_effective_addon_tariffs(), hourly_cfg=get_hourly_pricing_config(), user_ssh_keys=get_user_ssh_keys(session["user_id"]), one_click_apps=ONE_CLICK_APPS, selected_code=selected_code, store_mode=store_mode, error_msg=error_msg, success_msg=success_msg)
 
 
 @app.route("/server/<int:server_id>/power/<action>", methods=["POST"])
@@ -1950,12 +2560,102 @@ def user_rebuild_action(server_id):
             c.execute("UPDATE servers SET os_name=?, template_vmdk=? WHERE id=?", (chosen_os_name, chosen_vmdk, server_id))
         if host_id and vmid and esxi_ip and template:
             netplan_yaml = esxi_manager.generate_netplan_yaml(srv_ip, gateway or "185.42.212.129", netmask or "25", [x.strip() for x in re.split(r"[,\n]", extra_ips or "") if x.strip()], ipv6, ipv6_gw)
-            md, ud, nd = esxi_manager.generate_cloud_init_configs(vm_name or f"vm-{server_id}", ssh_user or "root", final_pass, netplan_yaml)
+            reb_app = (request.form.get("app_slug") or "none").strip().lower()
+            reb_keys = [r[0] for r in c.execute("SELECT public_key FROM user_ssh_keys WHERE user_id=?", (session["user_id"],)).fetchall() if r and r[0]]
+            md, ud, nd = esxi_manager.generate_cloud_init_configs(vm_name or f"vm-{server_id}", ssh_user or "root", final_pass, netplan_yaml, ssh_public_keys=reb_keys, app_slug=reb_app)
             esxi_manager.rebuild_vm_on_esxi(esxi_ip, esxi_port, esxi_user, esxi_pass, vmid, vm_name, datastore, chosen_vmdk or template, seed_iso_bytes=esxi_manager.build_cloud_init_iso(md, ud, nd))
         c.execute("INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'info', ?, ?)", (server_id, f"ریبیلد سیستم‌عامل سرور {vm_name or srv_ip} انجام شد.", datetime.datetime.utcnow().isoformat()))
         conn.commit()
     conn.close()
     return redirect(request.referrer or url_for("dashboard"))
+
+
+@app.route("/server/<int:server_id>/convert_to_monthly", methods=["POST"])
+@login_required
+def convert_hourly_to_monthly_action(server_id):
+    if not user_can_access_server(session["user_id"], session.get("role", "user"), server_id):
+        return "Forbidden", 403
+    pay_method = request.form.get("pay_method", "wallet").strip()
+    tracking_note = request.form.get("tracking_note", "").strip()
+    conn = get_db_connection()
+    c = conn.cursor()
+    s_row = c.execute("SELECT name, COALESCE(billing_type, 'monthly'), COALESCE(monthly_price, 1190000) FROM servers WHERE id=?", (server_id,)).fetchone()
+    if not s_row or s_row[1] != "hourly":
+        conn.close()
+        return redirect(url_for("dashboard", err="این سرور از نوع ساعتی نیست."))
+    srv_name, _, m_price = s_row
+    cost_toman = int(m_price) if int(m_price or 0) > 0 else 1190000
+
+    if session.get("role") in ["admin", "owner"] or pay_method == "wallet":
+        if session.get("role") not in ["admin", "owner"]:
+            c.execute("UPDATE users SET wallet_balance = wallet_balance - ? WHERE id=? AND COALESCE(wallet_balance, 0) >= ?", (cost_toman, session["user_id"], cost_toman))
+            if c.rowcount == 0:
+                conn.close()
+                return redirect(url_for("dashboard", err=f"موجودی کیف پول برای تبدیل به ماهانه ({cost_toman:,} تومان) کافی نیست. لطفاً کیف پول را شارژ کنید یا فیش بارگذاری نمایید."))
+            record_wallet_transaction(c, session["user_id"], -cost_toman, "hourly_to_monthly", f"تبدیل سرور ساعتی {srv_name} به ماهانه (با حفظ IP)", server_id=server_id)
+        note = _execute_convert_hourly_to_monthly(c, server_id)
+        conn.commit()
+        conn.close()
+        return redirect(url_for("dashboard", msg=note))
+
+    ok_file, file_or_err = save_validated_receipt(request.files.get("receipt_file"), session["user_id"])
+    if not ok_file:
+        conn.close()
+        return redirect(url_for("dashboard", err=file_or_err))
+    title = f"تبدیل سرور ساعتی {srv_name} به ماهانه (با حفظ IP)"
+    c.execute(
+        "INSERT INTO payment_requests (user_id, username, request_type, title, amount_toman, receipt_filename, tracking_note, payload_json, status, created_at) "
+        "VALUES (?, ?, 'convert_to_monthly', ?, ?, ?, ?, ?, 'pending', ?)",
+        (session["user_id"], session.get("username", "user"), title, cost_toman, file_or_err, tracking_note, json.dumps({"server_id": server_id}), datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")),
+    )
+    req_id = c.lastrowid
+    conn.commit()
+    conn.close()
+    notify_admin_new_receipt(req_id, session.get("username", "user"), title, cost_toman, tracking_note, file_or_err)
+    return redirect(url_for("dashboard", msg=f"درخواست تبدیل به ماهانه (#{req_id}) ثبت شد و پس از تایید فیش بدون تغییر IP اعمال می‌شود."))
+
+
+@app.route("/server/<int:server_id>/hostname_rdns", methods=["POST"])
+@login_required
+def update_hostname_rdns_action(server_id):
+    if not user_can_access_server(session["user_id"], session.get("role", "user"), server_id):
+        return "Forbidden", 403
+    new_hostname = (request.form.get("new_hostname") or "").strip().lower()
+    new_rdns = (request.form.get("rdns_ptr") or "").strip().lower()
+    conn = get_db_connection()
+    c = conn.cursor()
+    row = c.execute("SELECT name, ip, username, password FROM servers WHERE id=?", (server_id,)).fetchone()
+    if not row:
+        conn.close()
+        return redirect(url_for("dashboard"))
+    old_name, sip, ssh_u, ssh_p = row
+    msgs = []
+    errs = []
+    if new_hostname and new_hostname != (old_name or "").lower():
+        clean_h = re.sub(r"[^a-z0-9.-]", "", new_hostname).strip(".-")
+        if len(clean_h) < 2 or len(clean_h) > 63:
+            errs.append("فرمت Hostname معتبر نیست.")
+        else:
+            c.execute("UPDATE servers SET name=?, updated_at=? WHERE id=?", (clean_h, datetime.datetime.utcnow().isoformat(), server_id))
+            fb_u, fb_p = get_vm_fallback_creds()
+            ok_h, h_msg = esxi_manager.set_linux_hostname_via_ssh(sip, ssh_u or "root", ssh_p or "", clean_h, fallback_user=fb_u, fallback_password=fb_p)
+            msgs.append(h_msg if ok_h else f"نام در پنل به {clean_h} تغییر یافت ({h_msg})")
+            invalidate_servers_cache()
+    if new_rdns:
+        if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", new_rdns):
+            errs.append("فرمت دامنه PTR / rDNS معتبر نیست (مثال: mail.example.com).")
+        else:
+            c.execute("UPDATE servers SET rdns_ptr=?, updated_at=? WHERE id=?", (new_rdns, datetime.datetime.utcnow().isoformat(), server_id))
+            c.execute("INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'info', ?, ?)", (server_id, f"درخواست ثبت rDNS (PTR) برای {sip} -> {new_rdns} توسط {session.get('username')}", datetime.datetime.utcnow().isoformat()))
+            adm_chat = (get_system_settings().get("admin_chat_id") or "").strip()
+            if adm_chat:
+                send_telegram_alert(adm_chat, "🌐 *درخواست تنظیم rDNS (PTR)*\n👤 کاربر: `" + str(session.get("username", "")) + "`\n🖥️ IP: `" + str(sip) + "`\n🔗 PTR: `" + str(new_rdns) + "`")
+            msgs.append(f"رکورد rDNS ({new_rdns}) ثبت شد و برای اعمال در دیتاسنتر به تیم فنی ارسال گردید.")
+    conn.commit()
+    conn.close()
+    if errs:
+        return redirect(url_for("user_ip_service_page", server_id=server_id, err=" | ".join(errs)))
+    return redirect(url_for("user_ip_service_page", server_id=server_id, msg=" | ".join(msgs) if msgs else "تغییری ثبت نشد."))
 
 
 @app.route("/server/<int:server_id>/user_ip_service", methods=["GET", "POST"])
@@ -1974,7 +2674,7 @@ def user_ip_service_page(server_id):
     if not s_row:
         conn.close()
         return "Server not found", 404
-    srv = {"id": s_row[0], "name": s_row[1], "ip": s_row[2], "netmask": s_row[3] or "25", "gateway": s_row[4] or "", "ipv6": s_row[5] or "", "ipv6_gateway": s_row[6] or "", "extra_ips": s_row[7] or "", "username": s_row[8], "password": s_row[9]}
+    srv = {"id": s_row[0], "name": s_row[1], "ip": s_row[2], "netmask": s_row[3] or "25", "gateway": s_row[4] or "", "ipv6": s_row[5] or "", "ipv6_gateway": s_row[6] or "", "extra_ips": s_row[7] or "", "username": s_row[8], "password": s_row[9], "rdns_ptr": s_row[10] or ""}
     if request.method == "POST":
         op_type = request.form.get("op_type", "change_ip")
         op_type = op_type if op_type in ("change_ip", "add_extra_ip") else "change_ip"
@@ -1989,6 +2689,8 @@ def user_ip_service_page(server_id):
                     if c.rowcount == 0:
                         error_msg = f"موجودی کیف پول کافی نیست ({ip_service_fee:,} تومان)."
                 if not error_msg:
+                    if session.get("role") not in ["admin", "owner"]:
+                        record_wallet_transaction(c, session["user_id"], -int(ip_service_fee), "ip_service", f"خدمات آی‌پی ({op_type}) برای سرور {srv['name']}", server_id=server_id)
                     success_msg = _execute_ip_service(c, server_id, op_type)
                     conn.commit()
                     c.execute("SELECT ip, netmask, gateway, extra_ips FROM servers WHERE id=?", (server_id,))
@@ -2111,6 +2813,8 @@ def upgrade_vps_page(server_id):
                 if c.rowcount == 0:
                     error_msg = f"موجودی کیف پول کافی نیست ({total_cost:,} تومان)."
             if not error_msg:
+                if session.get("role") not in ["admin", "owner"]:
+                    record_wallet_transaction(c, session["user_id"], -int(total_cost), "vps_upgrade", f"ارتقای منابع سرور {srv['name']} (+{add_cpu}C / +{add_ram}G RAM / +{add_disk}G SSD)", server_id=server_id)
                 success_msg = _execute_vps_upgrade(c, server_id, add_cpu, add_ram, add_disk)
                 conn.commit()
                 srv["cpus"] += add_cpu; srv["ram_gb"] += add_ram; srv["disk_gb"] += add_disk
@@ -2153,6 +2857,8 @@ def renew_vps_action(server_id):
             if c.rowcount == 0:
                 conn.close()
                 return redirect(url_for("wallet_page"))
+        if session.get("role") not in ["admin", "owner"]:
+            record_wallet_transaction(c, session["user_id"], -int(total_cost), "vps_renew", f"تمدید {months} ماهه سرور {srv_name}", server_id=server_id)
         _execute_vps_renewal(c, server_id, months)
         conn.commit()
         conn.close()
@@ -2404,6 +3110,36 @@ def manage_plans_page():
                     set_system_setting(k, request.form.get(k, "").strip())
             set_system_setting("addon_promo_active", "1" if request.form.get("addon_promo_active") == "1" else "0")
             upgrade_msg = "تعرفه‌ها ذخیره شد."
+        elif ft == "hourly_pricing":
+            try:
+                mk_pct = max(0.0, min(300.0, float(request.form.get("hourly_markup_percent", "20") or 20)))
+            except ValueError:
+                mk_pct = 20.0
+            gib_raw = (request.form.get("hourly_traffic_gib_price") or "").strip()
+            gib_save = str(int(gib_raw)) if gib_raw.isdigit() and int(gib_raw) > 0 else ""
+            try:
+                up_h = max(0, min(168, int(request.form.get("hourly_upfront_hours", "12") or 12)))
+            except ValueError:
+                up_h = 12
+            try:
+                up_g = max(0, min(500, int(request.form.get("hourly_upfront_gib", "10") or 10)))
+            except ValueError:
+                up_g = 10
+            set_system_setting("hourly_markup_percent", f"{mk_pct:g}")
+            set_system_setting("hourly_traffic_gib_price", gib_save)
+            set_system_setting("hourly_upfront_hours", str(up_h))
+            set_system_setting("hourly_upfront_gib", str(up_g))
+            updated_cnt = 0
+            if request.form.get("apply_to_existing_hourly") == "1":
+                mult_new = 1.0 + (mk_pct / 100.0)
+                for sid_h, mp_h in c.execute("SELECT id, COALESCE(monthly_price, 1190000) FROM servers WHERE COALESCE(billing_type, 'monthly')='hourly' AND COALESCE(active, 1)=1").fetchall():
+                    new_hr = int(round((int(mp_h or 1190000) / 720.0) * mult_new))
+                    c.execute("UPDATE servers SET hourly_rate_toman=? WHERE id=?", (new_hr, sid_h))
+                    updated_cnt += 1
+                conn.commit()
+                invalidate_servers_cache()
+            extra_note = f" و نرخ {updated_cnt} سرور ساعتی فعال نیز بروزرسانی شد." if updated_cnt > 0 else "."
+            upgrade_msg = f"تنظیمات تعرفه ساعتی (+{mk_pct:g}٪ نسبت به ماهانه) با موفقیت ذخیره شد{extra_note}"
         elif ft == "toggle_all_promo":
             c.execute("UPDATE vps_plans SET promo_active=?", (1 if request.form.get("promo_state") == "1" else 0,))
             conn.commit()
@@ -2416,7 +3152,7 @@ def manage_plans_page():
     c.execute("SELECT id, code, name_fa, name_en, cpus, ram_gb, disk_gb, traffic_gib, price_toman, badge, active, promo_price_toman, COALESCE(promo_label, 'تخفیف بلک فرایدی'), COALESCE(promo_active, 0) FROM vps_plans ORDER BY price_toman ASC")
     plans = [{"id": r[0], "code": r[1], "name_fa": r[2], "name_en": r[3], "cpus": r[4], "ram_gb": r[5], "disk_gb": r[6], "traffic_gib": r[7], "price_toman": r[8], "badge": r[9], "active": bool(r[10]), "promo_price_toman": r[11], "promo_label": r[12], "promo_active": bool(r[13])} for r in c.fetchall()]
     conn.close()
-    return render_template("manage_plans.html", plans=plans, settings=get_system_settings(), pool=get_available_hardware_pool(), upgrade_msg=upgrade_msg)
+    return render_template("manage_plans.html", plans=plans, settings=get_system_settings(), hourly_cfg=get_hourly_pricing_config(), pool=get_available_hardware_pool(), upgrade_msg=upgrade_msg)
 
 
 @app.route("/admin_payments")
@@ -2869,8 +3605,8 @@ def run_hourly_billing_cycle(now_dt: datetime.datetime | None = None) -> dict:
     now_iso = now_dt.isoformat()
     cfg = get_system_settings()
     admin_chat = (cfg.get("admin_chat_id") or "").strip()
-    ad_tariffs = get_effective_addon_tariffs()
-    hourly_gib_rate = (ad_tariffs["tb_eff"] / 1000.0) * 1.20
+    hourly_cfg = get_hourly_pricing_config()
+    hourly_gib_rate = float(hourly_cfg["gib_price_eff"])
 
     stats = {"billed_servers": 0, "total_deducted": 0, "suspended": 0, "resumed": 0, "expired_tests": 0}
     conn = get_db_connection()
@@ -2929,7 +3665,7 @@ def run_hourly_billing_cycle(now_dt: datetime.datetime | None = None) -> dict:
 
         elapsed_sec = (now_dt - last_dt).total_seconds()
         hours_due = int(elapsed_sec // 3600) if elapsed_sec >= 3600 else 0
-        base_hr = int(h_rate or round(((m_price or 1190000) / 720.0) * 1.20))
+        base_hr = int(h_rate or round(((m_price or 1190000) / 720.0) * hourly_cfg["markup_multiplier"]))
         base_charge = base_hr * hours_due
 
         delta_gib = max(0.0, float(t_usage or 0.0) - float(last_t or 0.0))
@@ -2947,7 +3683,9 @@ def run_hourly_billing_cycle(now_dt: datetime.datetime | None = None) -> dict:
         new_last_billed_at = (last_dt + datetime.timedelta(hours=hours_due)).isoformat() if hours_due > 0 else last_b_at
         new_last_traffic = round(float(last_t or 0.0) + billed_gib, 6) if bill_traffic else float(last_t or 0.0)
         c.execute("UPDATE servers SET last_billed_at=?, last_billed_traffic_gib=?, traffic_limit=0, updated_at=? WHERE id=?", (new_last_billed_at, new_last_traffic, now_iso, sid))
-        c.execute("INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'info', ?, ?)", (sid, f"کسر ساعتی سرور {sname}: {base_charge:,} ت ({hours_due} ساعت) + {traffic_charge:,} ت ({billed_gib:.3f} GiB) = {total_charge:,} تومان", now_iso))
+        desc_bill = f"کسر ساعتی سرور {sname}: {base_charge:,} ت ({hours_due} ساعت) + {traffic_charge:,} ت ({billed_gib:.3f} GiB)"
+        record_wallet_transaction(c, uid, -int(total_charge), "hourly_usage", desc_bill, server_id=sid, created_at=now_dt.strftime("%Y-%m-%d %H:%M:%S"))
+        c.execute("INSERT INTO events (server_id, level, message, created_at) VALUES (?, 'info', ?, ?)", (sid, f"{desc_bill} = {total_charge:,} تومان", now_iso))
         conn.commit()
         stats["billed_servers"] += 1
         stats["total_deducted"] += total_charge
@@ -2979,6 +3717,11 @@ def run_hourly_billing_cycle(now_dt: datetime.datetime | None = None) -> dict:
                 send_telegram_alert(tu[0], end_msg)
             if admin_chat:
                 send_telegram_alert(admin_chat, end_msg)
+
+    # 4. Smart low-wallet & low-traffic automated warning tickets
+    alert_stats = check_and_send_smart_alert_tickets(c, now_dt=now_dt)
+    conn.commit()
+    stats.update(alert_stats)
 
     conn.close()
     return stats
@@ -3088,7 +3831,7 @@ def admin_settings_page():
     if request.method == "POST":
         action = request.form.get("action", "save")
         if action == "save":
-            for fk in ("bank_card_number", "bank_card_holder", "bank_sheba", "bank_name", "telegram_bot_token", "telegram_bot_username", "admin_chat_id", "telegram_proxy", "traffic_billing_mode", "support_group_chat_id", "vm_fallback_ssh_user"):
+            for fk in ("bank_card_number", "bank_card_holder", "bank_sheba", "bank_name", "telegram_bot_token", "telegram_bot_username", "admin_chat_id", "telegram_proxy", "traffic_billing_mode", "support_group_chat_id", "vm_fallback_ssh_user", "low_wallet_alert_hours", "low_wallet_alert_toman", "low_traffic_alert_pct"):
                 if fk in request.form:
                     set_system_setting(fk, request.form.get(fk, "").strip())
             if (request.form.get("vm_fallback_ssh_password") or "").strip():
@@ -3472,6 +4215,8 @@ def recharge_traffic_action(server_id):
             if c.rowcount == 0:
                 conn.close()
                 return redirect(url_for("wallet_page"))
+        if not is_admin:
+            record_wallet_transaction(c, session["user_id"], -int(cost_toman), "traffic_recharge", f"خرید +{add_amount:g} GiB ترافیک برای سرور {s_row[0]}", server_id=server_id)
         _execute_traffic_recharge(c, server_id, add_amount)
         conn.commit()
         conn.close()
@@ -3701,12 +4446,15 @@ def manage_users():
         role = role if role in (("user", "support", "sales", "admin") if is_owner else ("user", "support", "sales")) else "user"
         wallet_balance = int(request.form.get("wallet_balance", 0) or 0)
         perms = [p for p in request.form.getlist("perms") if p in ALL_MODULE_KEYS] if "has_perm_matrix" in request.form else list(ROLE_DEFAULT_PERMS.get(role, ROLE_DEFAULT_PERMS["user"]))
-        target_u = c.execute("SELECT username, role FROM users WHERE id=?", (uid,)).fetchone()
+        target_u = c.execute("SELECT username, role, COALESCE(wallet_balance, 0) FROM users WHERE id=?", (uid,)).fetchone()
         if target_u and target_u[0].lower() != OWNER_USERNAME.lower() and target_u[1] != "owner" and (is_owner or target_u[1] != "admin"):
+            old_wbal = int(target_u[2] or 0)
             if password:
-                c.execute("UPDATE users SET username=?, password=?, role=?, telegram_chat_id=?, wallet_balance=?, permissions=? WHERE id=?", (username, generate_password_hash(password), role, request.form.get("telegram_chat_id", "").strip(), wallet_balance, json.dumps(perms), uid))
+                c.execute("UPDATE users SET username=?, password=?, role=?, telegram_chat_id=?, wallet_balance=?, permissions=?, last_low_wallet_ticket_at=CASE WHEN ?>? THEN NULL ELSE last_low_wallet_ticket_at END WHERE id=?", (username, generate_password_hash(password), role, request.form.get("telegram_chat_id", "").strip(), wallet_balance, json.dumps(perms), wallet_balance, old_wbal, uid))
             else:
-                c.execute("UPDATE users SET username=?, role=?, telegram_chat_id=?, wallet_balance=?, permissions=? WHERE id=?", (username, role, request.form.get("telegram_chat_id", "").strip(), wallet_balance, json.dumps(perms), uid))
+                c.execute("UPDATE users SET username=?, role=?, telegram_chat_id=?, wallet_balance=?, permissions=?, last_low_wallet_ticket_at=CASE WHEN ?>? THEN NULL ELSE last_low_wallet_ticket_at END WHERE id=?", (username, role, request.form.get("telegram_chat_id", "").strip(), wallet_balance, json.dumps(perms), wallet_balance, old_wbal, uid))
+            if wallet_balance != old_wbal:
+                record_wallet_transaction(c, uid, wallet_balance - old_wbal, "admin_adjust", f"تغییر دستی موجودی توسط مدیر ({session.get('username', 'admin')})", balance_after=wallet_balance)
             sync_user_servers_by_wallet(uid, c=c)
             conn.commit()
         conn.close()
@@ -3807,8 +4555,35 @@ def api_servers():
 def api_server_series(server_id):
     if not user_can_access_server(session["user_id"], session["role"], server_id):
         return jsonify({"error": "Forbidden"}), 403
+    rng = (request.args.get("range") or "").strip().lower()
     conn = get_db_connection()
-    rows = list(reversed(conn.cursor().execute("SELECT created_at, usage_gib FROM traffic_samples WHERE server_id=? ORDER BY id DESC LIMIT ?", (server_id, min(int(request.args.get("limit", 3600)), 10000))).fetchall()))
+    c = conn.cursor()
+    if rng in ("24h", "7d", "30d"):
+        hours_map = {"24h": 24, "7d": 168, "30d": 720}
+        cutoff_iso = (datetime.datetime.utcnow() - datetime.timedelta(hours=hours_map[rng])).isoformat()
+        rows = c.execute(
+            "SELECT created_at, usage_gib FROM traffic_samples WHERE server_id=? AND created_at>=? ORDER BY id ASC",
+            (server_id, cutoff_iso),
+        ).fetchall()
+        # Downsample cleanly to <= 120 points for crisp charting
+        if len(rows) > 120:
+            step = max(1, len(rows) // 120)
+            rows = rows[::step] + ([rows[-1]] if rows[-1] != rows[::step][-1] else [])
+        delta_gib = 0.0
+        for i in range(1, len(rows)):
+            d = float(rows[i][1] or 0.0) - float(rows[i - 1][1] or 0.0)
+            if d > 0:
+                delta_gib += d
+        days_div = hours_map[rng] / 24.0
+        conn.close()
+        return jsonify({
+            "range": rng,
+            "points": [{"t": r[0], "traffic_gb": round(float(r[1] or 0.0), 4)} for r in rows],
+            "delta_gib": round(delta_gib, 3),
+            "avg_gib_per_day": round(delta_gib / days_div, 2) if days_div > 0 else 0.0,
+            "sample_count": len(rows),
+        })
+    rows = list(reversed(c.execute("SELECT created_at, usage_gib FROM traffic_samples WHERE server_id=? ORDER BY id DESC LIMIT ?", (server_id, min(int(request.args.get("limit", 3600)), 10000))).fetchall()))
     conn.close()
     return jsonify([{"t": r[0], "traffic_gb": r[1]} for r in rows])
 

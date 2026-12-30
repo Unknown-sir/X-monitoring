@@ -148,5 +148,118 @@ class TestSecurityAndBilling(unittest.TestCase):
                 pass
 
 
+    def test_dynamic_hourly_pricing_ledger_estimates_alerts_and_convert(self):
+        import app as cc_app
+        import esxi_manager
+        tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp_db.close()
+        old_db = cc_app.DB_PATH
+        try:
+            cc_app.DB_PATH = tmp_db.name
+            cc_app._WAL_INITIALIZED = False
+            cc_app.init_db()
+
+            # 1) Custom hourly markup = 50% and direct GiB price = 1200 Toman
+            cc_app.set_system_setting("hourly_markup_percent", "50")
+            cc_app.set_system_setting("hourly_traffic_gib_price", "1200")
+            cc_app.set_system_setting("hourly_upfront_hours", "6")
+            cc_app.set_system_setting("hourly_upfront_gib", "5")
+
+            hcfg = cc_app.get_hourly_pricing_config()
+            self.assertEqual(hcfg["markup_percent"], 50.0)
+            self.assertEqual(hcfg["gib_price_eff"], 1200)
+            self.assertEqual(hcfg["upfront_hours"], 6)
+            self.assertEqual(hcfg["upfront_gib"], 5)
+
+            plans = cc_app.get_active_plans()
+            bronze = [p for p in plans if p["code"] == "bronze"][0]
+            self.assertEqual(bronze["hourly_price"], int(round((1190000 / 720.0) * 1.50)))
+
+            # 2) Cloud-Init SSH key vault + 1-Click App injection
+            md, ud, nd = esxi_manager.generate_cloud_init_configs(
+                "app-vm", "root", "Secret123", "network:\n  version: 2\n",
+                ssh_public_keys=["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyExample1234567890 user@host"],
+                app_slug="docker",
+            )
+            self.assertIn("ssh_authorized_keys:", ud)
+            self.assertIn("AAAAC3NzaC1lZDI1NTE5AAAAITestKeyExample1234567890", ud)
+            self.assertIn("docker", ud)
+
+            # 3) Provision hourly + monthly servers, seed traffic_samples, verify estimates, ledger & auto alert tickets
+            conn = cc_app.get_db_connection()
+            c = conn.cursor()
+            c.execute("INSERT INTO users (username, password, role, active, wallet_balance) VALUES ('u_smart', 'x', 'user', 1, 15000)")
+            uid = c.lastrowid
+            cc_app._execute_vps_provisioning(c, uid, "u_smart", bronze["id"], "hr-dyn", "Pass123456", billing_type="hourly", app_slug="docker")
+            cc_app._execute_vps_provisioning(c, uid, "u_smart", bronze["id"], "mo-dyn", "Pass123456", billing_type="monthly")
+
+            sid_h, hr_rate = c.execute("SELECT id, hourly_rate_toman FROM servers WHERE name='hr-dyn'").fetchone()
+            sid_m = c.execute("SELECT id FROM servers WHERE name='mo-dyn'").fetchone()[0]
+            self.assertEqual(hr_rate, bronze["hourly_price"])
+
+            now_dt = datetime.datetime(2026, 12, 30, 12, 0, 0)
+            # Monthly server: 880 / 1000 GiB (88% >= 85% alert threshold), rate = 10 GiB/hour -> 12 hours left
+            c.execute("UPDATE servers SET traffic_usage=880.0, traffic_limit=1000.0, provisioning_status='ready' WHERE id=?", (sid_m,))
+            c.execute("INSERT INTO traffic_samples (server_id, usage_gib, created_at) VALUES (?, 860.0, ?)", (sid_m, (now_dt - datetime.timedelta(hours=2)).isoformat()))
+            c.execute("INSERT INTO traffic_samples (server_id, usage_gib, created_at) VALUES (?, 880.0, ?)", (sid_m, now_dt.isoformat()))
+
+            # Hourly server: 10 GiB/2h = 5 GiB/h -> traffic burn = 5*1200 = 6000 T/h + base ~2479 T/h = ~8479 T/h; wallet=15000 -> ~1.77h left!
+            c.execute("UPDATE servers SET traffic_usage=15.0, last_billed_traffic_gib=5.0, last_billed_at=?, provisioning_status='ready' WHERE id=?", ((now_dt - datetime.timedelta(hours=1)).isoformat(), sid_h))
+            c.execute("INSERT INTO traffic_samples (server_id, usage_gib, created_at) VALUES (?, 5.0, ?)", (sid_h, (now_dt - datetime.timedelta(hours=2)).isoformat()))
+            c.execute("INSERT INTO traffic_samples (server_id, usage_gib, created_at) VALUES (?, 15.0, ?)", (sid_h, now_dt.isoformat()))
+            conn.commit()
+
+            # Check monthly traffic depletion estimate
+            est_m = cc_app.estimate_server_depletion_info(c, sid_m, "monthly", 1000.0, 880.0, now_dt=now_dt)
+            self.assertEqual(est_m["kind"], "traffic")
+            self.assertAlmostEqual(est_m["gib_per_hour"], 10.0, places=2)
+            self.assertAlmostEqual(est_m["hours_left"], 12.0, places=1)
+
+            # Check hourly wallet depletion estimate
+            runway = cc_app.compute_user_wallet_runway(c, uid, 15000, hourly_cfg=hcfg, now_dt=now_dt)
+            self.assertTrue(runway["has_hourly"])
+            self.assertGreater(runway["burn_per_hour"], 8000)
+            self.assertLess(runway["hours_left"], 3.0)
+
+            # Check automated smart alert tickets (both low wallet AND low monthly traffic!)
+            alerts = cc_app.check_and_send_smart_alert_tickets(c, now_dt=now_dt)
+            self.assertEqual(alerts["low_wallet_tickets"], 1)
+            self.assertEqual(alerts["low_traffic_tickets"], 1)
+            # Second call within 24h must NOT spam duplicate tickets!
+            alerts2 = cc_app.check_and_send_smart_alert_tickets(c, now_dt=now_dt + datetime.timedelta(minutes=5))
+            self.assertEqual(alerts2["low_wallet_tickets"], 0)
+            self.assertEqual(alerts2["low_traffic_tickets"], 0)
+            conn.commit()
+
+            # Check wallet ledger recording on hourly billing cycle
+            conn.close()
+            with patch("hypervisor_adapter.EsxiSshAdapter.set_vnic_connection", return_value=(True, "ok")):
+                cc_app.run_hourly_billing_cycle(now_dt=now_dt)
+            ledger = cc_app.get_user_wallet_ledger(uid)
+            self.assertGreaterEqual(len(ledger), 1)
+            self.assertEqual(ledger[0]["tx_type"], "hourly_usage")
+            self.assertLess(ledger[0]["amount"], 0)
+
+            # 4) Convert hourly server to monthly preserving IP!
+            conn = cc_app.get_db_connection()
+            c = conn.cursor()
+            old_ip = c.execute("SELECT ip FROM servers WHERE id=?", (sid_h,)).fetchone()[0]
+            note = cc_app._execute_convert_hourly_to_monthly(c, sid_h)
+            conn.commit()
+            bt_after, lim_after, ip_after, hr_after = c.execute("SELECT billing_type, traffic_limit, ip, hourly_rate_toman FROM servers WHERE id=?", (sid_h,)).fetchone()
+            self.assertEqual(bt_after, "monthly")
+            self.assertEqual(float(lim_after), 1000.0)
+            self.assertEqual(ip_after, old_ip)
+            self.assertEqual(int(hr_after), 0)
+            conn.close()
+        finally:
+            cc_app.DB_PATH = old_db
+            cc_app._WAL_INITIALIZED = False
+            try:
+                os.unlink(tmp_db.name)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()

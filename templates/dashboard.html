@@ -22,6 +22,18 @@
 <div class="alert alert-danger anim-fade-up"><i class="fas fa-circle-exclamation me-1"></i> {{ request.args.get('err') }}</div>
 {% endif %}
 
+{% if wallet_runway and wallet_runway.has_hourly and wallet_runway.level in ('danger', 'warning') %}
+<div class="alert alert-{{ wallet_runway.level }} d-flex justify-content-between align-items-center flex-wrap gap-2 anim-fade-up">
+  <div>
+    <i class="fas fa-triangle-exclamation me-1"></i>
+    <strong>هشدار اعتبار کیف پول (سرورهای ساعتی):</strong>
+    {{ wallet_runway.label }} {% if wallet_runway.eta_date %}(تخمین صفر شدن: <span class="font-mono fw-bold">{{ wallet_runway.eta_date }}</span>){% endif %}
+    — در صورت صفر یا منفی شدن موجودی، شبکه تمام سرورهای شما تا شارژ مجدد مسدود می‌شود.
+  </div>
+  <a href="{{ url_for('wallet_page') }}" class="btn btn-sm btn-warning rounded-pill px-3"><i class="fas fa-wallet me-1"></i> شارژ فوری کیف پول</a>
+</div>
+{% endif %}
+
 <!-- Top Header Actions -->
 <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4 anim-fade-up">
   <div class="d-flex align-items-center gap-3">
@@ -112,6 +124,11 @@
         <div>
           <div class="small text-muted">موجودی کیف پول</div>
           <div class="fw-extrabold font-mono {% if (user_wallet|default(0)) <= 0 %}text-danger{% else %}text-gold{% endif %} mt-1" style="font-size: 1.35rem;">{{ "{:,}".format(user_wallet|default(0)) }} <span class="small text-muted">تومان</span></div>
+          {% if wallet_runway and wallet_runway.has_hourly %}
+            <div class="small mt-1 text-{{ 'danger' if wallet_runway.level == 'danger' else ('warning' if wallet_runway.level == 'warning' else 'info') }}" style="font-size: 0.74rem;">
+              <i class="fas fa-hourglass-half me-1"></i>{{ wallet_runway.label }}
+            </div>
+          {% endif %}
         </div>
         <span class="stat-icon bg-primary-subtle"><i class="fas fa-wallet"></i></span>
       </div>
@@ -209,6 +226,14 @@
           {% else %}
             <div class="small font-mono text-info mt-1"><i class="fas fa-calendar-day me-1"></i>تاریخ تمدید: {{ exp_at | jalali }}</div>
           {% endif %}
+          {% set est = server_estimates.get(srv_id) if server_estimates else None %}
+          {% if est %}
+            <div class="mt-1">
+              <span class="badge bg-{{ 'danger' if est.level == 'danger' else ('warning' if est.level == 'warning' else ('success' if est.level == 'success' else 'info')) }}-subtle" style="font-size: 0.71rem; white-space: normal; text-align: right;">
+                <i class="fas fa-chart-line me-1"></i>{{ est.label }}{% if est.eta_date and est.eta_date not in ('هم‌اکنون', 'اتمام یافته') %} • {{ est.eta_date }}{% endif %}
+              </span>
+            </div>
+          {% endif %}
         </div>
       </div>
 
@@ -238,6 +263,11 @@
         <a href="{{ url_for('upgrade_vps_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-primary">
           <i class="fas fa-arrow-up-right-dots"></i> ارتقای رم / CPU / هارد
         </a>
+        {% if b_type == 'hourly' %}
+        <button type="button" class="btn btn-sm btn-outline-success" onclick="openConvertMonthlyModal({{ srv_id }}, '{{ srv_name|e }}', '{{ srv_ip|e }}', {{ m_price }})">
+          <i class="fas fa-calendar-check"></i> تبدیل به ماهانه (با حفظ IP)
+        </button>
+        {% endif %}
         {% if esxi_id and vmid %}
         <a href="{{ url_for('snapshots_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-secondary">
           <i class="fas fa-camera"></i> اسنپ‌شات
@@ -294,6 +324,11 @@
                 <option value="{{ os_t.id }}">{{ os_t.name }}</option>
               {% endfor %}
             </select>
+            {% if one_click_apps %}
+            <select name="app_slug" class="form-select form-select-sm" style="max-width: 135px;" title="نصب خودکار اپلیکیشن">
+              {% for ap in one_click_apps %}<option value="{{ ap.slug }}">{{ ap.name }}</option>{% endfor %}
+            </select>
+            {% endif %}
             <input type="text" name="new_password" class="form-control form-control-sm font-mono" placeholder="رمز root" style="max-width: 105px;">
             <button type="submit" class="btn btn-sm btn-outline-warning" style="white-space: nowrap;">
               <i class="fas fa-compact-disc"></i> ریبیلد
@@ -444,7 +479,53 @@
   </div>
 </div>
 
+
+<!-- Convert Hourly Server to Monthly Modal -->
+<div class="modal fade" id="convertMonthlyModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content" style="background: var(--bg-card-solid); border: 1px solid rgba(16, 185, 129, 0.5); color: var(--text-main);">
+      <div class="modal-header border-bottom" style="border-color: var(--border-subtle) !important;">
+        <h5 class="modal-title fw-bold text-success"><i class="fas fa-calendar-check me-1"></i> تبدیل سرور ساعتی به ماهانه <span id="cmSrvLabel" class="font-mono"></span></h5>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button>
+      </div>
+      <form id="convertMonthlyForm" method="POST" action="" enctype="multipart/form-data">
+        <div class="modal-body d-flex flex-column gap-3">
+          <div class="alert alert-info small mb-0">
+            <i class="fas fa-shield-halved me-1"></i>
+            بدون هیچ‌گونه قطعی، ریبیلد یا تغییر آی‌پی! سرور شما با حفظ کامل اطلاعات و IP فعلی به پلن ماهانه ۳۰ روزه تبدیل می‌شود.
+          </div>
+          <div class="d-flex justify-content-between align-items-center p-2 rounded" style="background: rgba(139,92,246,0.12);">
+            <span class="small">مبلغ دوره ۱ ماهه:</span>
+            <strong class="font-mono text-gold" id="cmPriceLbl">0 تومان</strong>
+          </div>
+          <div>
+            <label class="form-label small">روش پرداخت</label>
+            <select name="pay_method" class="form-select form-select-sm" onchange="document.getElementById('cmReceiptArea').style.display=(this.value==='receipt'?'block':'none');">
+              <option value="wallet" selected>کسر آنی از کیف پول ({{ "{:,}".format(user_wallet|default(0)) }} تومان)</option>
+              <option value="receipt">واریز کارت به کارت و آپلود فیش</option>
+            </select>
+          </div>
+          <div id="cmReceiptArea" style="display: none;">
+            <input type="text" name="tracking_note" class="form-control form-control-sm font-mono mb-2" placeholder="کد پیگیری بانکی">
+            <input type="file" name="receipt_file" accept=".jpg,.jpeg,.png,.webp" class="form-control form-control-sm">
+          </div>
+        </div>
+        <div class="modal-footer border-top" style="border-color: var(--border-subtle) !important;">
+          <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
+          <button type="submit" class="btn btn-sm btn-success rounded-pill px-4"><i class="fas fa-check me-1"></i> تایید و تبدیل به ماهانه</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
 <script>
+function openConvertMonthlyModal(srvId, srvName, srvIp, mPrice) {
+  document.getElementById("cmSrvLabel").innerText = srvName + " (" + srvIp + ")";
+  document.getElementById("cmPriceLbl").innerText = Number(mPrice || 1190000).toLocaleString("en-US") + " تومان";
+  document.getElementById("convertMonthlyForm").action = "/server/" + srvId + "/convert_to_monthly";
+  new bootstrap.Modal(document.getElementById("convertMonthlyModal")).show();
+}
 function openChangePassModal(srvId, srvName, srvIp) {
   document.getElementById("cpSrvLabel").innerText = srvName + " (" + srvIp + ")";
   document.getElementById("changePassForm").action = "/server/" + srvId + "/change_password";

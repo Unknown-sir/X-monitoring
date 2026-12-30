@@ -15,6 +15,24 @@
     <div class="col-md-6 col-xl-4"><div class="card h-100"><div class="card-body"><div class="fw-semibold mb-3">تاخیر شبکه (Ping)</div><div class="d-flex justify-content-between align-items-center p-3 rounded-3" style="background: var(--bg-input);"><div><div class="small text-muted">پینگ مستقیم</div><div class="fs-4 fw-bold font-mono text-success"><span id="ping_time">0</span> <small class="fs-6 text-muted">ms</small></div></div><div><span id="server_live_badge" class="badge bg-success-subtle rounded-pill px-3 py-2">متصل</span><div id="server_live_err" class="small text-danger mt-1" style="display:none;"></div></div></div></div></div></div>
   </div>
   <div class="card"><div class="card-body p-4"><div class="d-flex justify-content-between mb-3"><h5 class="h6 fw-bold mb-0"><i class="fas fa-wave-square text-primary me-1"></i> نمودار زنده ترافیک شبکه (Mbps)</h5><span class="small text-muted">۲۰ نمونه اخیر</span></div><div style="height: 280px;"><canvas id="liveNetChart"></canvas></div></div></div>
+
+  <!-- Historical Traffic Analytics (24h / 7d / 30d) -->
+  <div class="card mt-4">
+    <div class="card-body p-4">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div>
+          <h5 class="h6 fw-bold mb-1"><i class="fas fa-clock-rotate-left text-gold me-1"></i> نمودار تاریخچه‌ای مصرف ترافیک (GiB)</h5>
+          <div class="small text-muted">مصرف در بازه انتخابی: <strong class="font-mono text-info" id="histDeltaLbl">0 GiB</strong> • میانگین روزانه: <strong class="font-mono text-gold" id="histAvgLbl">0 GiB/روز</strong></div>
+        </div>
+        <div class="btn-group btn-group-sm" role="group">
+          <button type="button" class="btn btn-primary" id="histBtn24h" onclick="loadHistoricalTraffic('24h')">۲۴ ساعت اخیر</button>
+          <button type="button" class="btn btn-outline-primary" id="histBtn7d" onclick="loadHistoricalTraffic('7d')">۷ روز اخیر</button>
+          <button type="button" class="btn btn-outline-primary" id="histBtn30d" onclick="loadHistoricalTraffic('30d')">۳۰ روز اخیر</button>
+        </div>
+      </div>
+      <div style="height: 250px;"><canvas id="histTrafficChart"></canvas></div>
+    </div>
+  </div>
 </div>
 <script>
 const netLabels=[], netDown=[], netUp=[], ctx=document.getElementById('liveNetChart').getContext('2d');
@@ -42,5 +60,29 @@ function updateMetrics(){
   }).finally(()=>{busy=false;});
 }
 updateMetrics(); setInterval(updateMetrics, 2000);
+
+const hCtx = document.getElementById('histTrafficChart').getContext('2d');
+let histChart = null;
+async function loadHistoricalTraffic(rng) {
+  ['24h', '7d', '30d'].forEach(r => {
+    const b = document.getElementById('histBtn' + r);
+    if (b) b.className = (r === rng) ? 'btn btn-primary' : 'btn btn-outline-primary';
+  });
+  try {
+    const d = await (await fetch('/api/server/{{ server_id }}/series?range=' + rng)).json();
+    const pts = d.points || [];
+    document.getElementById('histDeltaLbl').textContent = Number(d.delta_gib || 0).toFixed(2) + ' GiB';
+    document.getElementById('histAvgLbl').textContent = Number(d.avg_gib_per_day || 0).toFixed(2) + ' GiB/روز';
+    const labels = pts.map(p => { const dt = new Date(p.t); return rng === '24h' ? dt.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : dt.toLocaleDateString(); });
+    const vals = pts.map(p => p.traffic_gb);
+    if (!histChart) {
+      histChart = new Chart(hCtx, { type: 'line', data: { labels, datasets: [{ label: 'مجموع ترافیک ثبت‌شده (GiB)', data: vals, borderColor: '#8B5CF6', backgroundColor: 'rgba(139,92,246,0.18)', fill: true, tension: 0.3, pointRadius: 1 }] }, options: { responsive: true, maintainAspectRatio: false } });
+    } else {
+      histChart.data.labels = labels; histChart.data.datasets[0].data = vals; histChart.update();
+    }
+  } catch (e) {}
+}
+loadHistoricalTraffic('24h');
+
 </script>
 {% endblock %}

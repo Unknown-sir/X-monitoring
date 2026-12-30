@@ -42,7 +42,7 @@
         <h3 class="fw-bold mb-1" style="font-size: 1.15rem;">{{ plan.name_fa }}</h3>
         {% if store_mode == 'hourly' %}
           <div class="cc-plan-price text-info" style="font-size: 1.35rem;">{{ "{:,}".format(plan.hourly_price) }} <span class="small fw-normal text-muted" style="font-size: 0.78rem;">تومان / ساعت</span></div>
-          <div class="small text-muted mb-2 font-mono" style="font-size: 0.75rem;">ترافیک: {{ "{:,}".format(((addon_tariffs.tb_eff / 1000.0) * 1.20)|round|int if addon_tariffs else 900) }} ت / GiB</div>
+          <div class="small text-muted mb-2 font-mono" style="font-size: 0.75rem;">ترافیک: {{ "{:,}".format(hourly_cfg.gib_price_eff if hourly_cfg else 900) }} ت / GiB</div>
         {% else %}
           {% if plan.promo_active and plan.promo_price_toman %}
             <div class="my-2">
@@ -105,6 +105,54 @@
           <div><label class="form-label">نام سرور / Hostname (انگلیسی)</label><input type="text" name="vm_name" class="form-control font-mono" placeholder="ubuntu-srv1" required></div>
           <div><label class="form-label">رمز عبور root (حداقل ۶ کاراکتر)</label><input type="text" name="root_password" class="form-control font-mono" placeholder="StrongPassword123" required></div>
           <div><label class="form-label">انتخاب سیستم‌عامل (OS Template)</label><select name="os_template_id" class="form-select">{% for os_t in os_templates %}<option value="{{ os_t.id }}">{{ os_t.name }}</option>{% endfor %}</select></div>
+          {% if one_click_apps %}
+          <div>
+            <label class="form-label"><i class="fas fa-cubes text-info me-1"></i> نصب یک‌کلیکی اپلیکیشن (1-Click Apps)</label>
+            <select name="app_slug" class="form-select">
+              {% for ap in one_click_apps %}
+                <option value="{{ ap.slug }}">{{ ap.name }} — {{ ap.desc }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          {% endif %}
+          <div>
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <label class="form-label mb-0"><i class="fas fa-key text-gold me-1"></i> تزریق خودکار کلیدهای SSH ذخیره‌شده (اختیاری)</label>
+              <a href="{{ url_for('profile') }}" class="small text-info">مدیریت کلیدها</a>
+            </div>
+            {% if user_ssh_keys %}
+            <div class="d-flex flex-wrap gap-2">
+              {% for sk in user_ssh_keys %}
+              <label class="cc-perm-item py-1 px-2">
+                <input type="checkbox" name="ssh_key_ids" value="{{ sk.id }}">
+                <span class="font-mono small">{{ sk.label }}</span>
+              </label>
+              {% endfor %}
+            </div>
+            {% else %}
+            <div class="small text-muted">کلید SSH ثبت نکرده‌اید؛ برای ورود بدون رمز می‌توانید از <a href="{{ url_for('profile') }}">پروفایل</a> کلید اضافه کنید.</div>
+            {% endif %}
+          </div>
+
+          {% if store_mode == 'hourly' %}
+          <div class="p-3 rounded" style="background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35);">
+            <div class="fw-bold small text-info mb-2"><i class="fas fa-calculator me-1"></i> ماشین‌حساب سریع هزینه ساعتی</div>
+            <div class="row g-2 small">
+              <div class="col-6">
+                <label class="d-flex justify-content-between"><span>ساعت استفاده:</span><strong class="font-mono" id="ordCalcHLbl">24h</strong></label>
+                <input type="range" id="ordCalcH" min="1" max="720" value="24" class="form-range" oninput="updateHourlyUpfrontPreview()">
+              </div>
+              <div class="col-6">
+                <label class="d-flex justify-content-between"><span>ترافیک (GiB):</span><strong class="font-mono" id="ordCalcGLbl">50 GiB</strong></label>
+                <input type="range" id="ordCalcG" min="0" max="1500" step="10" value="50" class="form-range" oninput="updateHourlyUpfrontPreview()">
+              </div>
+            </div>
+            <div class="d-flex justify-content-between small mt-2 pt-2 border-top">
+              <span>تخمین کل هزینه برای این بازه:</span>
+              <strong class="font-mono text-success" id="ordCalcTotal">0 تومان</strong>
+            </div>
+          </div>
+          {% endif %}
           {% if store_mode == 'hourly' %}
             <input type="hidden" name="billing_type" value="hourly">
             <input type="hidden" name="pay_method" value="wallet">
@@ -112,11 +160,11 @@
               <div class="mb-2">
                 <i class="fas fa-triangle-exclamation me-1"></i>
                 <strong>شرایط سرور ساعتی:</strong>
-                سرورهای ساعتی <strong>محدودیت حجم ندارند (نامحدود)</strong> و تا زمانی که اعتبار کیف پول شما <strong>مثبت</strong> باشد متصل باقی می‌مانند. اگر موجودی کیف پول به <strong>۰ یا منفی</strong> برسد، شبکه تمامی سرورهای شما تا زمان شارژ مجدد ساسپند می‌شود. به محض تحویل، پیش‌پرداخت <strong>۱۲ ساعت + ۱۰ گیگابایت ترافیک</strong> (<span id="hourlyUpfrontPreview" class="font-mono fw-bold text-gold"></span> تومان) از کیف پول کسر می‌شود و حداقل ۱,۰۰۰ تومان مانده مثبت لازم است.
+                سرورهای ساعتی <strong>محدودیت حجم ندارند (نامحدود)</strong> و تا زمانی که اعتبار کیف پول شما <strong>مثبت</strong> باشد متصل باقی می‌مانند. اگر موجودی کیف پول به <strong>۰ یا منفی</strong> برسد، شبکه تمامی سرورهای شما تا زمان شارژ مجدد ساسپند می‌شود. به محض تحویل، پیش‌پرداخت <strong>{{ hourly_cfg.upfront_hours if hourly_cfg else 12 }} ساعت + {{ hourly_cfg.upfront_gib if hourly_cfg else 10 }} گیگابایت ترافیک</strong> (<span id="hourlyUpfrontPreview" class="font-mono fw-bold text-gold"></span> تومان) از کیف پول کسر می‌شود و حداقل ۱,۰۰۰ تومان مانده مثبت لازم است.
               </div>
               <label class="d-flex align-items-start gap-2 fw-bold" style="cursor: pointer;">
                 <input type="checkbox" name="hourly_confirm" id="hourlyConfirmChk" value="1" required style="accent-color: #8B5CF6; margin-top: 3px;">
-                <span>تایید می‌کنم مبلغ پیش‌پرداخت کسر شود، برای ادامه اتصال موجودی کیف پول باید مثبت بماند و تا ۱۲ ساعت امکان حذف سرور وجود ندارد.</span>
+                <span>تایید می‌کنم مبلغ پیش‌پرداخت کسر شود، برای ادامه اتصال موجودی کیف پول باید مثبت بماند و تا {{ hourly_cfg.upfront_hours if hourly_cfg else 12 }} ساعت امکان حذف سرور وجود ندارد.</span>
               </label>
             </div>
           {% else %}
@@ -163,13 +211,22 @@
 
 <script>
 const PLAN_HOURLY_MAP = { {% for plan in plans %}"{{ plan.id }}": {{ plan.hourly_price }},{% endfor %} };
-const GIB_10_COST = {{ ((addon_tariffs.tb_eff / 1000.0) * 1.20 * 10)|round|int if addon_tariffs else 9000 }};
+const HOURLY_GIB_RATE = {{ hourly_cfg.gib_price_eff if hourly_cfg else 900 }};
+const UPFRONT_HOURS = {{ hourly_cfg.upfront_hours if hourly_cfg else 12 }};
+const UPFRONT_GIB = {{ hourly_cfg.upfront_gib if hourly_cfg else 10 }};
 const PLAN_EFF_PRICE_MAP = { {% for plan in plans %}"{{ plan.id }}": {{ plan.effective_price }},{% endfor %} };
 function updateHourlyUpfrontPreview() {
   const checkedPlan = document.querySelector("input[name='plan_id']:checked");
   const hrRate = PLAN_HOURLY_MAP[checkedPlan ? checkedPlan.value : ""] || 1983;
   const el = document.getElementById("hourlyUpfrontPreview");
-  if (el) el.innerText = ((12 * hrRate) + GIB_10_COST).toLocaleString("en-US");
+  if (el) el.innerText = Math.round((UPFRONT_HOURS * hrRate) + (UPFRONT_GIB * HOURLY_GIB_RATE)).toLocaleString("en-US");
+  const ch = document.getElementById("ordCalcH"), cg = document.getElementById("ordCalcG");
+  if (ch && cg) {
+    const h = Number(ch.value || 24), g = Number(cg.value || 0);
+    document.getElementById("ordCalcHLbl").innerText = h + " ساعت";
+    document.getElementById("ordCalcGLbl").innerText = g + " GiB";
+    document.getElementById("ordCalcTotal").innerText = Math.round((h * hrRate) + (g * HOURLY_GIB_RATE)).toLocaleString("en-US") + " تومان";
+  }
 }
 async function applyOrderCoupon() {
   const code = (document.getElementById("couponCodeInput").value || "").trim();
