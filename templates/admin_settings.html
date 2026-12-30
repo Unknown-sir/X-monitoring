@@ -1,1 +1,132 @@
-{% extends "base.html" %}{% block title %}تنظیمات{% endblock %}{% block content %}<h2 class="h4 mb-3">تنظیمات کارت، ربات و پروکسی</h2>{% if message %}<div class="alert alert-success">{{ message }}</div>{% endif %}{% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}<form method="POST" action="{{ url_for('admin_settings_page') }}" class="card p-4"><input type="hidden" name="action" value="save"><div class="row g-3"><div class="col-md-6"><label class="form-label">شماره کارت</label><input type="text" name="bank_card_number" value="{{ settings.bank_card_number }}" class="form-control font-mono"></div><div class="col-md-6"><label class="form-label">صاحب حساب</label><input type="text" name="bank_card_holder" value="{{ settings.bank_card_holder }}" class="form-control"></div><div class="col-md-6"><label class="form-label">توکن بات تلگرام</label><input type="text" name="telegram_bot_token" value="{{ settings.telegram_bot_token }}" class="form-control font-mono"></div><div class="col-md-6"><label class="form-label">چت‌آیدی مدیر</label><input type="text" name="admin_chat_id" value="{{ settings.admin_chat_id }}" class="form-control font-mono"></div><div class="col-md-6"><label class="form-label">پروکسی SOCKS5</label><input type="text" name="telegram_proxy" value="{{ settings.telegram_proxy }}" class="form-control font-mono"></div><div class="col-md-6"><label class="form-label">نحوه محاسبه ترافیک</label><select name="traffic_billing_mode" class="form-select"><option value="download" {% if settings.traffic_billing_mode=='download' %}selected{% endif %}>دانلود</option><option value="upload" {% if settings.traffic_billing_mode=='upload' %}selected{% endif %}>آپلود</option><option value="both" {% if settings.traffic_billing_mode=='both' %}selected{% endif %}>دانلود + آپلود</option></select></div><div class="col-12 text-end"><button class="btn btn-primary rounded-pill px-4">ذخیره</button></div></div></form>{% endblock %}
+{% extends "base.html" %}
+{% block title %}تنظیمات کارت، ربات و پروکسی | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4 anim-fade-up">
+  <div>
+    <h1 class="fw-extrabold m-0" style="font-size: 1.35rem;">
+      <i class="fas fa-sliders text-primary me-1"></i> تنظیمات حساب بانکی، ربات تلگرام و پروکسی ایران
+    </h1>
+    <span class="small text-muted">تمامی تغییرات بدون نیاز به ری‌استارت شدن پروژه به صورت زنده اعمال می‌شوند</span>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <form method="POST" action="{{ url_for('admin_settings_page') }}" class="m-0">
+      <input type="hidden" name="action" value="backup_now">
+      <button type="submit" class="btn btn-sm btn-primary rounded-pill px-3">
+        <i class="fas fa-database"></i> ارسال فوری بکاپ دیتابیس به تلگرام مالک
+      </button>
+    </form>
+    <form method="POST" action="{{ url_for('admin_settings_page') }}" class="m-0">
+      <input type="hidden" name="action" value="hourly_report_now">
+      <button type="submit" class="btn btn-sm btn-outline-primary rounded-pill px-3">
+        <i class="fas fa-chart-bar"></i> ارسال فوری گزارش ساعتی مصرف به تلگرام
+      </button>
+    </form>
+    <form method="POST" action="{{ url_for('admin_settings_page') }}" class="m-0">
+      <input type="hidden" name="action" value="test_telegram">
+      <button type="submit" class="btn btn-sm btn-outline-info rounded-pill px-3">
+        <i class="fas fa-satellite-dish"></i> تست اتصال ربات با پروکسی
+      </button>
+    </form>
+  </div>
+</div>
+
+{% if message %}<div class="alert alert-success"><i class="fas fa-check-circle me-1"></i> {{ message }}</div>{% endif %}
+{% if error_msg %}<div class="alert alert-danger"><i class="fas fa-circle-exclamation me-1"></i> {{ error_msg }}</div>{% endif %}
+
+<form method="POST" action="{{ url_for('admin_settings_page') }}" class="anim-fade-up delay-1">
+  <input type="hidden" name="action" value="save">
+  <div class="row g-4">
+    <div class="col-12 col-xl-6">
+      <div class="card p-4 h-100">
+        <h3 class="fw-bold mb-3" style="font-size: 1.1rem;"><i class="fas fa-credit-card text-gold me-1"></i> اطلاعات کارت بانکی مدیریت (جهت نمایش به مشتریان)</h3>
+        <div class="d-flex flex-column gap-3">
+          <div><label class="form-label">شماره کارت ۱۶ رقمی</label><input type="text" name="bank_card_number" value="{{ settings.bank_card_number }}" class="form-control font-mono" required></div>
+          <div><label class="form-label">نام صاحب حساب</label><input type="text" name="bank_card_holder" value="{{ settings.bank_card_holder }}" class="form-control" required></div>
+          <div><label class="form-label">شماره شبا (IBAN)</label><input type="text" name="bank_sheba" value="{{ settings.bank_sheba }}" class="form-control font-mono"></div>
+          <div><label class="form-label">نام بانک</label><input type="text" name="bank_name" value="{{ settings.bank_name }}" class="form-control"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-12 col-xl-6">
+      <div class="card p-4 h-100">
+        <h3 class="fw-bold mb-3" style="font-size: 1.1rem;"><i class="fab fa-telegram text-info me-1"></i> تنظیمات زنده ربات تلگرام، چت آنلاین و پروکسی SOCKS5</h3>
+        <div class="d-flex flex-column gap-3">
+          <div><label class="form-label">توکن ربات تلگرام (Bot Token)</label><input type="text" name="telegram_bot_token" value="{{ settings.telegram_bot_token }}" class="form-control font-mono" placeholder="123456789:ABCdef..."></div>
+          <div><label class="form-label">آیدی (یوزرنیم) ربات تلگرام</label><input type="text" name="telegram_bot_username" value="{{ settings.telegram_bot_username }}" class="form-control font-mono" style="direction:ltr;" placeholder="@IronCoreCloudBot"></div>
+          <div><label class="form-label">چت آیدی عددی مدیر (Admin Chat ID جهت دریافت فیش‌ها)</label><input type="text" name="admin_chat_id" value="{{ settings.admin_chat_id }}" class="form-control font-mono" placeholder="مثلاً 987654321"></div>
+          <div class="p-3 rounded-3 border border-secondary border-opacity-50 mt-2">
+            <div class="fw-bold small text-warning mb-2"><i class="fas fa-user-shield me-1"></i> اکانت SSH پشتیبان پیش‌فرض روی همه سرورها (Fallback)</div>
+            <div class="row g-2">
+              <div class="col-md-6"><label class="form-label small text-muted">نام کاربری پشتیبان</label><input type="text" name="vm_fallback_ssh_user" value="{{ settings.vm_fallback_ssh_user or '' }}" class="form-control form-control-sm font-mono" style="direction:ltr;"></div>
+              <div class="col-md-6"><label class="form-label small text-muted">رمز عبور پشتیبان {% if settings.vm_fallback_ssh_password %}<span class="text-success">(ثبت شده)</span>{% endif %}</label><input type="password" name="vm_fallback_ssh_password" value="" class="form-control form-control-sm font-mono" style="direction:ltr;" placeholder="برای حفظ رمز فعلی خالی بگذارید" autocomplete="new-password"></div>
+            </div>
+          </div>
+          <div><label class="form-label">چت آیدی گروه پشتیبانی تلگرام</label><input type="text" name="support_group_chat_id" value="{{ settings.support_group_chat_id }}" class="form-control font-mono" placeholder="مثلاً -1001234567890"></div>
+          <div><label class="form-label">پروکسی اتصال به تلگرام (SOCKS5 / HTTP)</label><input type="text" name="telegram_proxy" value="{{ settings.telegram_proxy }}" class="form-control font-mono" placeholder="socks5://user:pass@host:port"></div>
+          <div class="p-3 rounded" style="background: rgba(139, 92, 246, 0.12); border: 1px solid var(--primary);">
+            <label class="form-label text-gold"><i class="fas fa-gauge-high me-1"></i> نحوه محاسبه حجم مصرفی سرورها</label>
+            <select name="traffic_billing_mode" class="form-select">
+              <option value="download" {% if settings.traffic_billing_mode == 'download' or not settings.traffic_billing_mode %}selected{% endif %}>⬇️ فقط دانلود محاسبه شود (آپلود رایگان — پیش‌فرض)</option>
+              <option value="upload" {% if settings.traffic_billing_mode == 'upload' %}selected{% endif %}>⬆️ فقط آپلود محاسبه شود</option>
+              <option value="both" {% if settings.traffic_billing_mode == 'both' %}selected{% endif %}>↕️ مجموع دانلود + آپلود محاسبه شود</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="mt-4 text-end"><button type="submit" class="btn btn-lg btn-primary rounded-pill px-5"><i class="fas fa-floppy-disk"></i> ذخیره و اعمال آنی تنظیمات</button></div>
+</form>
+
+{% if session.get('role') == 'owner' or session.get('username') == owner_username %}
+<div class="card p-4 mt-4 anim-fade-up delay-2" style="border: 1px solid rgba(56, 189, 248, 0.45);">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+    <div>
+      <h3 class="fw-bold m-0" style="font-size: 1.15rem;"><i class="fas fa-globe text-info me-1"></i> اتصال دامنه اختصاصی، ریورس‌پروکسی Nginx و SSL خودکار (مخصوص Owner)</h3>
+      <span class="small text-muted">دامنه را وارد کنید تا پنل به صورت خودکار Nginx و گواهی Certbot SSL را تنظیم کند.</span>
+    </div>
+    <span class="badge bg-info-subtle font-mono" id="sslCurrentStatusBadge">{{ settings.panel_ssl_status or 'تنظیم نشده' }}</span>
+  </div>
+  <form id="domainSslForm" onsubmit="startDomainSslSetup(event)">
+    <div class="row g-3 align-items-end">
+      <div class="col-12 col-md-5"><label class="form-label">دامنه یا ساب‌دامنه پنل</label><input type="text" id="panelDomainInput" name="panel_domain" value="{{ settings.panel_domain or '' }}" class="form-control font-mono" placeholder="panel.example.com" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">ایمیل جهت ثبت گواهی Let's Encrypt</label><input type="email" id="panelSslEmailInput" name="panel_ssl_email" value="{{ settings.panel_ssl_email or '' }}" class="form-control font-mono" placeholder="admin@example.com"></div>
+      <div class="col-12 col-md-3"><button type="submit" id="domainSslSubmitBtn" class="btn btn-primary w-100 py-2 rounded-pill"><i class="fas fa-shield-halved"></i> نصب Nginx و دریافت SSL</button></div>
+    </div>
+  </form>
+  <div id="sslProgressWrap" class="mt-4 p-3 rounded" style="display: none; background: rgba(12, 12, 30, 0.72); border: 1px solid rgba(139, 92, 246, 0.35);">
+    <div class="d-flex justify-content-between align-items-center mb-2"><span id="sslStepText" class="small fw-bold text-info">در حال آماده‌سازی...</span><span id="sslPercentBadge" class="badge bg-primary-subtle font-mono">0%</span></div>
+    <div class="progress" style="height: 11px;"><div id="sslProgressBar" class="progress-bar" style="width: 0%;"></div></div>
+    <div id="sslSimpleErrorBox" class="alert alert-danger mt-3 mb-0" style="display: none;"><span id="sslSimpleErrorText"></span></div>
+    <div id="sslSuccessBox" class="alert alert-success mt-3 mb-0" style="display: none;"><span id="sslSuccessText"></span></div>
+  </div>
+</div>
+<script>
+let sslPollTimer = null;
+async function startDomainSslSetup(ev) {
+  ev.preventDefault();
+  const dom = document.getElementById("panelDomainInput").value.trim(), eml = document.getElementById("panelSslEmailInput").value.trim();
+  const btn = document.getElementById("domainSslSubmitBtn"), wrap = document.getElementById("sslProgressWrap");
+  const errBox = document.getElementById("sslSimpleErrorBox"), okBox = document.getElementById("sslSuccessBox");
+  wrap.style.display = "block"; errBox.style.display = "none"; okBox.style.display = "none"; btn.disabled = true;
+  try {
+    const data = await (await fetch("{{ url_for('api_domain_ssl_start') }}", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ panel_domain: dom, panel_ssl_email: eml }) })).json();
+    if (!data.ok) { errBox.style.display = "block"; document.getElementById("sslSimpleErrorText").innerText = data.error || "خطا"; btn.disabled = false; return; }
+    if (sslPollTimer) clearInterval(sslPollTimer);
+    sslPollTimer = setInterval(pollDomainSslStatus, 1000); pollDomainSslStatus();
+  } catch (e) { errBox.style.display = "block"; document.getElementById("sslSimpleErrorText").innerText = "خطا در ارتباط با سرور."; btn.disabled = false; }
+}
+async function pollDomainSslStatus() {
+  try {
+    const st = await (await fetch("{{ url_for('api_domain_ssl_status') }}")).json(); if (!st.ok) return;
+    document.getElementById("sslProgressBar").style.width = (st.percent || 0) + "%";
+    document.getElementById("sslPercentBadge").innerText = (st.percent || 0) + "%";
+    document.getElementById("sslStepText").innerText = st.step_text || "";
+    if (st.status === "success") { clearInterval(sslPollTimer); document.getElementById("sslSuccessBox").style.display = "block"; document.getElementById("sslSuccessText").innerHTML = 'فعال شد: <a href="https://' + st.domain + '" target="_blank" class="fw-bold text-white font-mono">https://' + st.domain + '</a>'; document.getElementById("domainSslSubmitBtn").disabled = false; }
+    else if (st.status === "error") { clearInterval(sslPollTimer); document.getElementById("sslSimpleErrorBox").style.display = "block"; document.getElementById("sslSimpleErrorText").innerText = st.error_simple || "خطا"; document.getElementById("domainSslSubmitBtn").disabled = false; }
+  } catch (e) {}
+}
+</script>
+{% endif %}
+{% endblock %}

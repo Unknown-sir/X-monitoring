@@ -1,1 +1,5 @@
-{% extends "base.html" %}{% block title %}نتیجه لایسنس{% endblock %}{% block content %}<div class="card p-4 text-center">{% if valid %}<div class="alert alert-success">لایسنس {{ license_key }} فعال شد ({{ days_left }} روز)</div>{% else %}<div class="alert alert-danger">لایسنس نامعتبر است</div>{% endif %}<a href="{{ url_for('admin_dashboard') }}" class="btn btn-secondary">بازگشت</a></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}نتیجه لایسنس | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="container mt-5 text-center">{% if valid %}<div class="alert alert-success"><h2>تبریک!</h2><p>لایسنس <strong>{{ license_key }}</strong> فعال شد — زمان باقی‌مانده: <strong>{{ days_left }}</strong> روز</p></div>{% else %}<div class="alert alert-danger"><h2>خطا</h2><p>لایسنس <strong>{{ license_key }}</strong> نامعتبر یا منقضی است!</p></div>{% endif %}<a href="{{ url_for('admin_dashboard') }}" class="btn btn-secondary mt-3 rounded-pill">بازگشت</a></div>
+{% endblock %}

@@ -1,58 +1,465 @@
 {% extends "base.html" %}
 {% block title %}پنل کاربری | آیرون کور کلود{% endblock %}
 {% block content %}
-{% if request.args.get('msg') %}<div class="alert alert-success">{{ request.args.get('msg') }}</div>{% endif %}
-{% if request.args.get('err') %}<div class="alert alert-danger">{{ request.args.get('err') }}</div>{% endif %}
-<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4">
-  <div><h1 class="fw-extrabold m-0" style="font-size:1.35rem;">کنسول ابری من</h1><span class="small text-muted">{{ servers|length }} سرور</span></div>
-  <div class="d-flex gap-2"><a href="{{ url_for('order_vps_page') }}" class="btn btn-primary rounded-pill">سفارش سرور جدید</a><a href="{{ url_for('wallet_page') }}" class="btn btn-outline-primary rounded-pill">شارژ کیف پول</a></div>
+
+{% set ns = namespace(total_used=0.0, total_limit=0.0, active_cnt=0, has_limited=false) %}
+{% for s in servers %}
+  {% set sb = (s[18] if s|length > 18 else 'monthly') or 'monthly' %}
+  {% set ns.total_used = ns.total_used + (s[4] or 0.0) %}
+  {% if sb != 'hourly' and (s[3] or 0) > 0 %}
+    {% set ns.total_limit = ns.total_limit + (s[3] or 0.0) %}
+    {% set ns.has_limited = true %}
+  {% endif %}
+  {% if s[8] %}{% set ns.active_cnt = ns.active_cnt + 1 %}{% endif %}
+{% endfor %}
+{% set total_pct = ((ns.total_used / ns.total_limit) * 100)|round(1) if ns.total_limit > 0 else 0 %}
+{% set dash_offset = (289 - (289 * ([total_pct, 100]|min) / 100))|round(1) %}
+
+{% if request.args.get('msg') %}
+<div class="alert alert-success anim-fade-up"><i class="fas fa-check-circle me-1"></i> {{ request.args.get('msg') }}</div>
+{% endif %}
+{% if request.args.get('err') %}
+<div class="alert alert-danger anim-fade-up"><i class="fas fa-circle-exclamation me-1"></i> {{ request.args.get('err') }}</div>
+{% endif %}
+
+<!-- Top Header Actions -->
+<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4 anim-fade-up">
+  <div class="d-flex align-items-center gap-3">
+    <span class="xm-logo-badge"><i class="fas fa-layer-group"></i></span>
+    <div>
+      <h1 class="fw-extrabold m-0" style="font-size: 1.35rem;">کنسول ابری من</h1>
+      <span class="small text-muted">{{ servers|length }} سرور ثبت‌شده • {{ ns.active_cnt }} سرور آنلاین</span>
+    </div>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <a href="{{ url_for('order_vps_page') }}" class="btn btn-primary rounded-pill px-3">
+      <i class="fas fa-plus"></i>
+      <span>سفارش سرور جدید</span>
+    </a>
+    <a href="{{ url_for('wallet_page') }}" class="btn btn-outline-primary rounded-pill px-3">
+      <i class="fas fa-wallet"></i>
+      <span>شارژ کیف پول (ارسال فیش)</span>
+    </a>
+  </div>
 </div>
+
+<!-- Visual Analytics & Charts Row -->
+<div class="row g-3 mb-4 anim-fade-up delay-1">
+  <!-- Chart 1: Total Bandwidth Donut Ring -->
+  <div class="col-12 col-md-4">
+    <div class="card p-3 h-100 d-flex flex-row align-items-center justify-content-between">
+      <div>
+        <div class="small text-muted mb-1">کل حجم مصرفی (دانلود)</div>
+        <div class="fw-extrabold font-mono" style="font-size: 1.35rem; color: var(--accent);">
+          {{ "%.1f"|format(ns.total_used) }} <span class="small text-muted">/ {% if ns.has_limited %}{{ "%.0f"|format(ns.total_limit) }} GiB{% else %}∞{% endif %}</span>
+        </div>
+        <div class="mt-2">
+          {% if ns.has_limited %}
+            <span class="badge bg-primary-subtle font-mono">{{ total_pct }}% مصرف‌شده</span>
+          {% else %}
+            <span class="badge bg-info-subtle font-mono">نامحدود (مصرفی)</span>
+          {% endif %}
+        </div>
+      </div>
+      <div style="position: relative; width: 104px; height: 104px; display: flex; align-items: center; justify-content: center;">
+        <svg width="104" height="104" viewBox="0 0 120 120" style="transform: rotate(-90deg);">
+          <circle cx="60" cy="60" r="46" fill="none" stroke="rgba(139,92,246,0.14)" stroke-width="13"></circle>
+          <circle cx="60" cy="60" r="46" fill="none" stroke="#8B5CF6" stroke-width="13" stroke-dasharray="289" stroke-dashoffset="{{ dash_offset if ns.has_limited else 0 }}" stroke-linecap="round"></circle>
+        </svg>
+        <span class="font-mono fw-extrabold" style="position: absolute; font-size: 0.9rem;">{% if ns.has_limited %}{{ total_pct }}%{% else %}∞{% endif %}</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Chart 2: Server Bandwidth Distribution Visual Chart -->
+  <div class="col-12 col-md-5">
+    <div class="card p-3 h-100 d-flex flex-column justify-content-between">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <span class="small fw-bold"><i class="fas fa-chart-column text-primary me-1"></i> نمودار حجم سرورها (GiB)</span>
+        <span class="badge bg-info-subtle">Live Telemetry</span>
+      </div>
+      {% if servers %}
+        <div class="d-flex flex-column gap-2 my-auto">
+          {% for s in servers[:3] %}
+          {% set sbtype = (s[18] if s|length > 18 else 'monthly') or 'monthly' %}
+          {% set slimit = s[3] or 0 %}
+          {% set spct = (((s[4] or 0) / slimit) * 100)|round(1) if (sbtype != 'hourly' and slimit > 0) else 0 %}
+          <div>
+            <div class="d-flex justify-content-between small mb-1" style="font-size: 0.76rem;">
+              <span class="font-mono fw-bold">{{ s[1] }} ({{ s[2] }})</span>
+              {% if sbtype == 'hourly' or slimit <= 0 %}
+                <span class="font-mono text-info">{{ "%.1f"|format(s[4] or 0) }} GiB / ∞</span>
+              {% else %}
+                <span class="font-mono text-gold">{{ "%.1f"|format(s[4] or 0) }} / {{ "%.0f"|format(slimit) }} GiB</span>
+              {% endif %}
+            </div>
+            <div class="progress" style="height: 8px;">
+              <div class="progress-bar" style="width: {{ [spct, 100]|min if (sbtype != 'hourly' and slimit > 0) else 100 }}%;"></div>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <div class="text-center text-muted small my-auto">پس از سفارش سرور، نمودار مصرف در این بخش نمایش داده می‌شود.</div>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- KPI 3: Wallet & Receipt Status -->
+  <div class="col-12 col-md-3">
+    <div class="card p-3 h-100 d-flex flex-column justify-content-between">
+      <div class="d-flex justify-content-between align-items-start">
+        <div>
+          <div class="small text-muted">موجودی کیف پول</div>
+          <div class="fw-extrabold font-mono {% if (user_wallet|default(0)) <= 0 %}text-danger{% else %}text-gold{% endif %} mt-1" style="font-size: 1.35rem;">{{ "{:,}".format(user_wallet|default(0)) }} <span class="small text-muted">تومان</span></div>
+        </div>
+        <span class="stat-icon bg-primary-subtle"><i class="fas fa-wallet"></i></span>
+      </div>
+      <div class="d-flex gap-2 mt-3">
+        <a href="{{ url_for('wallet_page') }}" class="btn btn-sm btn-primary w-100 rounded-pill">
+          <i class="fas fa-upload"></i> ارسال فیش واریزی
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Active Servers Grid -->
 {% if servers %}
 <div class="row g-4 mb-4">
   {% for s in servers %}
-  {% set srv_id=s[0] %}{% set srv_name=s[1] %}{% set srv_ip=s[2] %}{% set limit_gib=s[3] or 0 %}{% set usage_gib=s[4] or 0 %}
-  {% set is_susp=s[5] %}{% set esxi_id=s[6] %}{% set vmid=s[7] %}{% set is_active=s[8] %}{% set plan_title=s[9] or 'Cloud VPS' %}
-  {% set cpus=s[10] or 2 %}{% set ram_mb=s[11] or 2048 %}{% set disk_gb=s[12] or 20 %}{% set exp_at=s[13] or 'نامحدود' %}{% set m_price=s[14] or 1450000 %}
-  {% set prov_status=s[16] or 'ready' %}{% set pwr_state=s[17] or 'on' %}{% set b_type=(s[18] if s|length > 18 else 'monthly') or 'monthly' %}
-  {% set hr_rate=(s[19] if s|length > 19 else 0) or 0 %}{% set min_del=(s[21] if s|length > 21 else '') or '' %}{% set susp_reason=(s[22] if s|length > 22 else '') or '' %}
-  {% set is_unlimited=(b_type == 'hourly' or limit_gib <= 0) %}
-  {% set del_locked=(b_type == 'hourly' and min_del and now_utc_iso and now_utc_iso < min_del) %}
-  <div class="col-12 col-xl-6"><div class="cc-server-card">
-    <div class="d-flex justify-content-between flex-wrap gap-2">
-      <div><h3 class="fw-extrabold m-0 font-mono" style="font-size:1.15rem;">{{ srv_name }} <span class="badge bg-purple">{{ plan_title }}</span></h3><div class="small text-muted font-mono mt-1">{{ srv_ip }} • {{ cpus }}C / {{ (ram_mb/1024)|int }}G / {{ disk_gb }}G SSD</div></div>
-      <div class="text-end">
-        {% if is_susp %}<span class="badge bg-danger-subtle">{% if susp_reason == 'wallet' or b_type == 'hourly' %}مسدود (اتمام اعتبار کیف پول){% else %}مسدود{% endif %}</span>
-        {% elif not is_active %}<span class="badge bg-warning-subtle">خاموش</span>
-        {% else %}<span class="badge bg-success-subtle">آنلاین</span>{% endif %}
-        <div class="small font-mono text-gold mt-1">مصرف: {{ "%.2f"|format(usage_gib) }} GiB {% if is_unlimited %}/ نامحدود (بر اساس اعتبار کیف پول){% else %}/ {{ "%.0f"|format(limit_gib) }} GiB{% endif %}</div>
-        {% if b_type == 'hourly' %}<div class="small text-info font-mono">ساعتی ({{ "{:,}".format(hr_rate) }} ت/ساعت + ترافیک مصرفی)</div>{% else %}<div class="small text-info font-mono">تمدید: {{ exp_at | jalali }}</div>{% endif %}
+  {% set srv_id = s[0] %}
+  {% set srv_name = s[1] %}
+  {% set srv_ip = s[2] %}
+  {% set limit_gib = s[3] or 0 %}
+  {% set usage_gib = s[4] or 0 %}
+  {% set is_susp = s[5] %}
+  {% set esxi_id = s[6] %}
+  {% set vmid = s[7] %}
+  {% set is_active = s[8] %}
+  {% set plan_title = s[9] or 'Cloud VPS' %}
+  {% set cpus = s[10] or 2 %}
+  {% set ram_mb = s[11] or 2048 %}
+  {% set disk_gb = s[12] or 20 %}
+  {% set exp_at = s[13] or 'نامحدود' %}
+  {% set m_price = s[14] or 1450000 %}
+  {% set os_title = s[15] or 'Ubuntu 22.04 LTS' %}
+  {% set prov_status = s[16] or 'ready' %}
+  {% set pwr_state = s[17] or 'on' %}
+  {% set b_type = (s[18] if s|length > 18 else 'monthly') or 'monthly' %}
+  {% set hr_rate = (s[19] if s|length > 19 else 0) or 0 %}
+  {% set test_exp = (s[20] if s|length > 20 else '') or '' %}
+  {% set min_del = (s[21] if s|length > 21 else '') or '' %}
+  {% set susp_reason = (s[22] if s|length > 22 else '') or '' %}
+  {% set is_unlimited = (b_type == 'hourly' or limit_gib <= 0) %}
+  {% set del_locked = (b_type == 'hourly' and min_del and now_utc_iso and now_utc_iso < min_del) %}
+  {% set pct = ((usage_gib / limit_gib) * 100)|round(1) if (not is_unlimited and limit_gib > 0) else 0 %}
+  {% set ring_off = (176 - (176 * ([pct, 100]|min) / 100))|round(1) %}
+
+  <div class="col-12 col-xl-6 anim-fade-up delay-2">
+    <div class="cc-server-card">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <div class="d-flex align-items-center gap-3">
+          <div class="cc-ring-wrap">
+            <svg viewBox="0 0 66 66">
+              <circle cx="33" cy="33" r="28" fill="none" stroke="rgba(139,92,246,0.15)" stroke-width="6"></circle>
+              <circle cx="33" cy="33" r="28" fill="none" stroke="{% if is_unlimited %}#38BDF8{% elif pct >= 90 %}#F43F5E{% elif pct >= 75 %}#F59E0B{% else %}#8B5CF6{% endif %}" stroke-width="6" stroke-dasharray="176" stroke-dashoffset="{{ 0 if is_unlimited else ring_off }}" stroke-linecap="round"></circle>
+            </svg>
+            <span class="cc-ring-label font-mono">{% if is_unlimited %}∞{% else %}{{ pct|int }}%{% endif %}</span>
+          </div>
+          <div>
+            <div class="d-flex align-items-center gap-2">
+              <h3 class="fw-extrabold m-0 font-mono" style="font-size: 1.15rem;">{{ srv_name }}</h3>
+              <span class="badge bg-purple">{{ plan_title }}</span>
+            </div>
+            <div class="small text-muted mt-1 font-mono">
+              <i class="fas fa-network-wired text-primary me-1"></i> {{ srv_ip }}
+              <span class="ms-2">• {{ cpus }}C / {{ (ram_mb / 1024)|int }}G / {{ disk_gb }}G SSD</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="text-end">
+          {% if prov_status == 'provisioning' %}
+            <span class="badge bg-info-subtle"><i class="fas fa-spinner fa-spin me-1"></i> در حال ساخت و نصب...</span>
+          {% elif prov_status == 'failed' %}
+            <span class="badge bg-danger-subtle"><i class="fas fa-triangle-exclamation me-1"></i> خطا در ساخت سرور</span>
+          {% elif is_susp %}
+            {% if susp_reason == 'wallet' or b_type == 'hourly' %}
+              <span class="badge bg-danger-subtle"><i class="fas fa-ban"></i> مسدود (اتمام اعتبار کیف پول)</span>
+            {% else %}
+              <span class="badge bg-danger-subtle"><i class="fas fa-ban"></i> مسدود (اتمام حجم / سررسید)</span>
+            {% endif %}
+          {% elif pwr_state == 'off' or not is_active %}
+            <span class="badge bg-warning-subtle"><i class="fas fa-power-off"></i> خاموش</span>
+          {% else %}
+            <span class="badge bg-success-subtle"><span class="pulse-dot me-1"></span> آنلاین</span>
+          {% endif %}
+          {% if is_unlimited %}
+            <div class="small font-mono text-gold mt-1">مصرف دانلود: {{ "%.2f"|format(usage_gib) }} GiB</div>
+            <div class="small font-mono text-success mt-1">سقف حجم: نامحدود (بر اساس اعتبار کیف پول)</div>
+          {% else %}
+            <div class="small font-mono text-gold mt-1">مصرف دانلود: {{ "%.2f"|format(usage_gib) }} / {{ "%.0f"|format(limit_gib) }} GiB</div>
+            <div class="small font-mono text-success mt-1">حجم باقی‌مانده: {{ "%.2f"|format([0, limit_gib - usage_gib]|max) }} GiB</div>
+          {% endif %}
+          {% if b_type == 'test_1h' %}
+            <div class="small font-mono text-warning mt-1"><i class="fas fa-hourglass-half me-1"></i>سرور تست ۱ ساعته (حذف خودکار پس از ۱ ساعت)</div>
+          {% elif b_type == 'hourly' %}
+            <div class="small font-mono text-info mt-1"><i class="fas fa-clock me-1"></i>ساعتی ({{ "{:,}".format(hr_rate) }} ت/ساعت + ترافیک مصرفی)</div>
+          {% else %}
+            <div class="small font-mono text-info mt-1"><i class="fas fa-calendar-day me-1"></i>تاریخ تمدید: {{ exp_at | jalali }}</div>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Action Toolbar -->
+      <div class="d-flex flex-wrap gap-2 pt-2 border-top">
+        <a href="{{ url_for('live_port', server_id=srv_id) }}" class="btn btn-sm btn-primary">
+          <i class="fas fa-chart-area"></i> چارت زنده
+        </a>
+        <a href="{{ url_for('server_console_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-info">
+          <i class="fas fa-terminal"></i> کنسول وب
+        </a>
+        <button type="button" class="btn btn-sm btn-outline-warning" onclick="openChangePassModal({{ srv_id }}, '{{ srv_name|e }}', '{{ srv_ip|e }}')">
+          <i class="fas fa-key"></i> تغییر رمز
+        </button>
+        <form method="POST" action="{{ url_for('user_power_action', server_id=srv_id, action='on') }}" class="m-0">
+          <button type="submit" class="btn btn-sm btn-outline-primary"><i class="fas fa-play"></i> روشن</button>
+        </form>
+        <form method="POST" action="{{ url_for('user_power_action', server_id=srv_id, action='reboot') }}" class="m-0" onsubmit="return confirm('ریبوت سرور {{ srv_name }}؟')">
+          <button type="submit" class="btn btn-sm btn-outline-warning"><i class="fas fa-rotate-right"></i> ریبوت</button>
+        </form>
+        <form method="POST" action="{{ url_for('user_power_action', server_id=srv_id, action='off') }}" class="m-0" onsubmit="return confirm('خاموش کردن سرور {{ srv_name }}؟')">
+          <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-power-off"></i> خاموش</button>
+        </form>
+        <a href="{{ url_for('user_ip_service_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-info">
+          <i class="fas fa-globe"></i> تغییر / خرید IP
+        </a>
+        <a href="{{ url_for('upgrade_vps_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-primary">
+          <i class="fas fa-arrow-up-right-dots"></i> ارتقای رم / CPU / هارد
+        </a>
+        {% if esxi_id and vmid %}
+        <a href="{{ url_for('snapshots_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-secondary">
+          <i class="fas fa-camera"></i> اسنپ‌شات
+        </a>
+        {% endif %}
+        {% if del_locked %}
+        <button type="button" class="btn btn-sm btn-outline-secondary" disabled title="امکان حذف سرور ساعتی تا ۱۲ ساعت اول پس از تحویل وجود ندارد">
+          <i class="fas fa-lock"></i> قفل حذف (۱۲ ساعت اول)
+        </button>
+        {% else %}
+        <button type="button" class="btn btn-sm btn-outline-danger" onclick="openUserDeleteModal({{ srv_id }}, '{{ srv_name|e }}', '{{ srv_ip|e }}')">
+          <i class="fas fa-trash-can"></i> حذف سرور
+        </button>
+        {% endif %}
+      </div>
+
+      <!-- Traffic Recharge & Rebuild Row -->
+      <div class="row g-2 pt-2 border-top">
+        {% if b_type == 'hourly' %}
+        <div class="col-12 col-md-7 d-flex align-items-center justify-content-between flex-wrap gap-2">
+          <span class="small text-info"><i class="fas fa-infinity me-1"></i> حجم سرور ساعتی نامحدود است و هزینه هر ساعت و ترافیک از کیف پول کسر می‌شود.</span>
+          <a href="{{ url_for('wallet_page') }}" class="btn btn-sm btn-outline-primary rounded-pill"><i class="fas fa-wallet me-1"></i> شارژ کیف پول</a>
+        </div>
+        {% else %}
+        <div class="col-12 col-md-7">
+          <form method="POST" action="{{ url_for('recharge_traffic_action', server_id=srv_id) }}" enctype="multipart/form-data" class="d-flex flex-wrap gap-1 align-items-center">
+            {% set tb_p = addon_tariffs.tb_eff if addon_tariffs else 750000 %}
+            <select name="add_amount" class="form-select form-select-sm" style="width: auto; flex: 1;">
+              <option value="1000" selected>+1 TB ({{ "{:,}".format(tb_p) }} ت){% if addon_tariffs and addon_tariffs.addon_promo_active and addon_tariffs.tb_eff < addon_tariffs.tb_base %} 🔥{% endif %}</option>
+              <option value="2000">+2 TB ({{ "{:,}".format(tb_p * 2) }} ت)</option>
+              <option value="3000">+3 TB ({{ "{:,}".format(tb_p * 3) }} ت)</option>
+              <option value="5000">+5 TB ({{ "{:,}".format(tb_p * 5) }} ت)</option>
+              <option value="10000">+10 TB ({{ "{:,}".format(tb_p * 10) }} ت)</option>
+            </select>
+            <select name="pay_method" class="form-select form-select-sm" style="width: auto;" onchange="this.form.querySelector('.rc-file-{{ srv_id }}').style.display = (this.value === 'receipt' ? 'block' : 'none');">
+              <option value="receipt" selected>با فیش واریزی</option>
+              <option value="wallet">از کیف پول</option>
+            </select>
+            <input type="text" name="coupon_code" class="form-control form-control-sm font-mono text-uppercase" placeholder="کد تخفیف" style="max-width: 95px;">
+            <button type="submit" class="btn btn-sm btn-primary">
+              <i class="fas fa-bolt"></i> شارژ حجم
+            </button>
+            <div class="w-100 rc-file-{{ srv_id }} mt-1">
+              <input type="file" name="receipt_file" accept=".jpg,.jpeg,.png,.webp" class="form-control form-control-sm" title="تصویر فیش واریزی">
+            </div>
+          </form>
+        </div>
+        {% endif %}
+
+        <div class="col-12 col-md-5">
+          <form method="POST" action="{{ url_for('user_rebuild_action', server_id=srv_id) }}" class="d-flex flex-wrap gap-1 align-items-center" onsubmit="return confirm('سیستم‌عامل سرور با حفظ آی‌پی {{ srv_ip }} نصب مجدد شود؟')">
+            <select name="os_template_id" class="form-select form-select-sm" style="flex: 1;">
+              {% for os_t in os_templates %}
+                <option value="{{ os_t.id }}">{{ os_t.name }}</option>
+              {% endfor %}
+            </select>
+            <input type="text" name="new_password" class="form-control form-control-sm font-mono" placeholder="رمز root" style="max-width: 105px;">
+            <button type="submit" class="btn btn-sm btn-outline-warning" style="white-space: nowrap;">
+              <i class="fas fa-compact-disc"></i> ریبیلد
+            </button>
+          </form>
+        </div>
+
+        {% if b_type == 'monthly' %}
+        <div class="col-12 pt-2 border-top">
+          <form method="POST" action="{{ url_for('renew_vps_action', server_id=srv_id) }}" enctype="multipart/form-data" class="d-flex flex-wrap gap-1 align-items-center">
+            <span class="small text-muted me-1"><i class="fas fa-calendar-check text-gold"></i> تمدید ماهانه:</span>
+            <select name="months" class="form-select form-select-sm" style="width: auto;">
+              <option value="1">۱ ماهه ({{ "{:,}".format(m_price) }} ت)</option>
+              <option value="3">۳ ماهه ({{ "{:,}".format(m_price * 3) }} ت)</option>
+            </select>
+            <select name="pay_method" class="form-select form-select-sm" style="width: auto;" onchange="this.form.querySelector('.rn-file-{{ srv_id }}').style.display = (this.value === 'receipt' ? 'inline-block' : 'none');">
+              <option value="receipt" selected>با فیش واریزی</option>
+              <option value="wallet">از کیف پول</option>
+            </select>
+            <input type="file" name="receipt_file" accept=".jpg,.jpeg,.png,.webp" class="form-control form-control-sm rn-file-{{ srv_id }}" style="max-width: 185px;">
+            <button type="submit" class="btn btn-sm btn-outline-primary">
+              <i class="fas fa-rotate"></i> تمدید سرویس
+            </button>
+          </form>
+        </div>
+        {% endif %}
       </div>
     </div>
-    <div class="d-flex flex-wrap gap-2 pt-2 border-top">
-      <a href="{{ url_for('live_port', server_id=srv_id) }}" class="btn btn-sm btn-primary">چارت زنده</a>
-      <a href="{{ url_for('server_console_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-info">کنسول وب</a>
-      <form method="POST" action="{{ url_for('user_power_action', server_id=srv_id, action='on') }}" class="m-0"><button class="btn btn-sm btn-outline-primary">روشن</button></form>
-      <form method="POST" action="{{ url_for('user_power_action', server_id=srv_id, action='reboot') }}" class="m-0"><button class="btn btn-sm btn-outline-warning">ریبوت</button></form>
-      <form method="POST" action="{{ url_for('user_power_action', server_id=srv_id, action='off') }}" class="m-0"><button class="btn btn-sm btn-outline-danger">خاموش</button></form>
-      <a href="{{ url_for('user_ip_service_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-info">تغییر/خرید IP</a>
-      <a href="{{ url_for('upgrade_vps_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-primary">ارتقای منابع</a>
-      {% if esxi_id and vmid %}<a href="{{ url_for('snapshots_page', server_id=srv_id) }}" class="btn btn-sm btn-outline-secondary">اسنپ‌شات</a>{% endif %}
-    </div>
-    <div class="pt-2 border-top">
-      {% if b_type == 'hourly' %}
-        <div class="d-flex justify-content-between align-items-center small"><span class="text-info">سقف ترافیک نامحدود است؛ هزینه ساعت و ترافیک از کیف پول کسر می‌شود.</span><a href="{{ url_for('wallet_page') }}" class="btn btn-sm btn-outline-primary rounded-pill">شارژ کیف پول</a></div>
-      {% else %}
-        <form method="POST" action="{{ url_for('recharge_traffic_action', server_id=srv_id) }}" enctype="multipart/form-data" class="d-flex flex-wrap gap-1 align-items-center">
-          <select name="add_amount" class="form-select form-select-sm" style="width:auto;"><option value="1000">+1 TB</option><option value="2000">+2 TB</option><option value="5000">+5 TB</option></select>
-          <select name="pay_method" class="form-select form-select-sm" style="width:auto;"><option value="receipt">با فیش</option><option value="wallet">کیف پول</option></select>
-          <input type="text" name="coupon_code" class="form-control form-control-sm font-mono" placeholder="کد تخفیف" style="max-width:95px;">
-          <input type="file" name="receipt_file" class="form-control form-control-sm" style="max-width:170px;">
-          <button class="btn btn-sm btn-primary">شارژ حجم</button>
-        </form>
-      {% endif %}
-    </div>
-  </div></div>
+  </div>
   {% endfor %}
 </div>
-{% else %}<div class="card p-5 text-center"><p>هنوز سروری ندارید.</p><a href="{{ url_for('order_vps_page') }}" class="btn btn-primary rounded-pill">سفارش سرور</a></div>{% endif %}
+{% else %}
+<div class="card p-5 text-center mb-4 anim-fade-up">
+  <div class="mb-3">
+    <span class="stat-icon bg-primary-subtle mx-auto" style="width: 60px; height: 60px; font-size: 1.6rem;">
+      <i class="fas fa-microchip"></i>
+    </span>
+  </div>
+  <h3 class="fw-bold mb-2" style="font-size: 1.15rem;">هنوز سروری در حساب شما فعال نیست</h3>
+  <div class="mt-3">
+    <a href="{{ url_for('order_vps_page') }}" class="btn btn-primary rounded-pill px-4">
+      <i class="fas fa-rocket"></i> سفارش اولین سرور مجازی
+    </a>
+  </div>
+</div>
+{% endif %}
+
+<!-- Recent Payment / Receipt Requests Status -->
+{% if my_requests %}
+<div class="card p-3 anim-fade-up delay-3">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <span class="fw-bold small"><i class="fas fa-receipt text-primary me-1"></i> آخرین درخواست‌ها و فیش‌های ارسالی</span>
+    <a href="{{ url_for('wallet_page') }}" class="small">مشاهده همه</a>
+  </div>
+  <div class="table-responsive">
+    <table class="table small mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>سفارش</th>
+          <th>مبلغ</th>
+          <th>وضعیت</th>
+          <th>توضیحات / علت رد</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in my_requests %}
+        <tr>
+          <td class="font-mono">#{{ r.id }}</td>
+          <td><strong>{{ r.title }}</strong></td>
+          <td class="font-mono text-gold">{{ "{:,}".format(r.amount_toman) }} تومان</td>
+          <td>
+            {% if r.status == 'approved' %}
+              <span class="badge bg-success-subtle"><i class="fas fa-check"></i> تایید و انجام شد</span>
+            {% elif r.status == 'rejected' %}
+              <span class="badge bg-danger-subtle"><i class="fas fa-xmark"></i> رد شده</span>
+            {% else %}
+              <span class="badge bg-warning-subtle"><i class="fas fa-clock"></i> منتظر تایید ادمین</span>
+            {% endif %}
+          </td>
+          <td class="small text-muted">{{ r.reject_reason or r.fulfillment_note or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+<!-- Change Server Root Password Modal -->
+<div class="modal fade" id="changePassModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content" style="background: var(--bg-card-solid); border: 1px solid rgba(139, 92, 246, 0.45); color: var(--text-main);">
+      <div class="modal-header border-bottom" style="border-color: var(--border-subtle) !important;">
+        <h5 class="modal-title fw-bold text-gold"><i class="fas fa-key me-1"></i> تغییر رمز root سرور <span id="cpSrvLabel" class="font-mono"></span></h5>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button>
+      </div>
+      <form id="changePassForm" method="POST" action="">
+        <div class="modal-body d-flex flex-column gap-3">
+          <div>
+            <label class="form-label small">رمز عبور جدید (حداقل ۶ کاراکتر)</label>
+            <input type="text" name="new_password" class="form-control font-mono" placeholder="NewStrongPass123" minlength="6" required>
+          </div>
+          <div>
+            <label class="form-label small">رمز فعلی سرور (اختیاری — فقط اگر قبلاً دستی تغییر داده‌اید)</label>
+            <input type="password" name="current_password" class="form-control font-mono" placeholder="خالی بگذارید = استفاده از رمز ثبت‌شده در پنل">
+          </div>
+        </div>
+        <div class="modal-footer border-top" style="border-color: var(--border-subtle) !important;">
+          <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
+          <button type="submit" class="btn btn-sm btn-primary rounded-pill px-4"><i class="fas fa-check me-1"></i> اعمال رمز جدید</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- User Delete Server Reason Modal -->
+<div class="modal fade" id="userDeleteModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content" style="background: var(--bg-card-solid); border: 1px solid rgba(244, 63, 94, 0.45); color: var(--text-main);">
+      <div class="modal-header border-bottom" style="border-color: var(--border-subtle) !important;">
+        <h5 class="modal-title fw-bold text-danger"><i class="fas fa-trash-can me-1"></i> حذف سرور <span id="delSrvLabel" class="font-mono"></span></h5>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button>
+      </div>
+      <form id="userDeleteForm" method="POST" action="">
+        <div class="modal-body d-flex flex-column gap-3">
+          <p class="small text-muted mb-1">با حذف سرور، کسر هزینه ساعتی بلافاصله متوقف شده و سرور به صورت کامل پاک می‌شود. لطفاً علت حذف را انتخاب کنید:</p>
+          <label class="cc-perm-item">
+            <input type="radio" name="delete_reason" value="not_needed" checked required>
+            <span>دیگر به کارم نمی‌آید</span>
+          </label>
+          <label class="cc-perm-item">
+            <input type="radio" name="delete_reason" value="ip_access" required>
+            <span>اکسسی آی‌پی (اختلال یا فیلترینگ آی‌پی)</span>
+          </label>
+          <label class="cc-perm-item">
+            <input type="radio" name="delete_reason" value="other" required>
+            <span>سایر</span>
+          </label>
+        </div>
+        <div class="modal-footer border-top" style="border-color: var(--border-subtle) !important;">
+          <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
+          <button type="submit" class="btn btn-sm btn-danger rounded-pill px-4">تایید و حذف کامل سرور</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<script>
+function openChangePassModal(srvId, srvName, srvIp) {
+  document.getElementById("cpSrvLabel").innerText = srvName + " (" + srvIp + ")";
+  document.getElementById("changePassForm").action = "/server/" + srvId + "/change_password";
+  new bootstrap.Modal(document.getElementById("changePassModal")).show();
+}
+function openUserDeleteModal(srvId, srvName, srvIp) {
+  document.getElementById("delSrvLabel").innerText = srvName + " (" + srvIp + ")";
+  document.getElementById("userDeleteForm").action = "/server/" + srvId + "/user_delete";
+  new bootstrap.Modal(document.getElementById("userDeleteModal")).show();
+}
+(function() {
+  const hasProv = {{ 'true' if servers|selectattr(16, 'equalto', 'provisioning')|list|length > 0 else 'false' }};
+  if (hasProv) {
+    setTimeout(() => { window.location.reload(); }, 8000);
+  }
+})();
+</script>
 {% endblock %}

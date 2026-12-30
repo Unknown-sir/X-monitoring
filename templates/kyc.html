@@ -1,1 +1,21 @@
-{% extends "base.html" %}{% block title %}احراز هویت{% endblock %}{% block content %}<div class="card p-4"><h3>احراز هویت کاربری (KYC)</h3>{% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}{% if success_msg %}<div class="alert alert-success">{{ success_msg }}</div>{% endif %}<form method="POST" action="{{ url_for('kyc_page') }}" class="row g-3"><div class="col-md-4"><input type="text" name="full_name" value="{{ kyc.full_name }}" class="form-control" placeholder="نام و نام خانوادگی" required></div><div class="col-md-4"><input type="text" name="phone_number" value="{{ kyc.phone_number }}" class="form-control font-mono" placeholder="09..." required></div><div class="col-md-4"><input type="text" name="national_id" value="{{ kyc.national_id }}" class="form-control font-mono" placeholder="کد ملی" required></div><div class="col-12"><button class="btn btn-primary rounded-pill">ثبت</button></div></form></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}احراز هویت کاربری | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="row justify-content-center anim-fade-up"><div class="col-12 col-xl-8"><div class="card p-4">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3 pb-3 border-bottom">
+    <div class="d-flex align-items-center gap-3"><span class="xm-logo-badge"><i class="fas fa-id-card"></i></span><div><h1 class="fw-extrabold m-0" style="font-size: 1.3rem;">احراز هویت کاربری آیرون کور کلود</h1><span class="small text-muted">ثبت نام و نام خانوادگی، شماره تلفن همراه و کد ملی معتبر</span></div></div>
+    <div>{% if kyc.kyc_status == 'verified' %}<span class="badge bg-success-subtle px-3 py-2">احراز تایید شده</span>{% elif kyc.kyc_status == 'pending' %}<span class="badge bg-warning-subtle px-3 py-2">در انتظار تایید</span>{% elif kyc.kyc_status == 'rejected' %}<span class="badge bg-danger-subtle px-3 py-2">رد شده</span>{% else %}<span class="badge bg-primary-subtle px-3 py-2">ثبت اطلاعات</span>{% endif %}</div>
+  </div>
+  {% if kyc.reject_reason %}<div class="alert alert-danger"><strong>علت رد قبلی:</strong> {{ kyc.reject_reason }}</div>{% endif %}
+  {% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}
+  {% if success_msg %}<div class="alert alert-success">{{ success_msg }}</div>{% endif %}
+  <form method="POST" action="{{ url_for('kyc_page') }}" class="d-flex flex-column gap-3 mt-2">
+    <div class="row g-3">
+      <div class="col-12 col-md-4"><label class="form-label">نام و نام خانوادگی کامل</label><input type="text" name="full_name" value="{{ kyc.full_name }}" class="form-control" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">شماره تلفن همراه (۱۱ رقمی)</label><input type="text" name="phone_number" value="{{ kyc.phone_number }}" class="form-control font-mono" placeholder="09123456789" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">کد ملی ۱۰ رقمی</label><input type="text" name="national_id" value="{{ kyc.national_id }}" class="form-control font-mono" maxlength="10" required></div>
+    </div>
+    <div class="text-end pt-3 border-top"><button type="submit" class="btn btn-primary rounded-pill px-5 py-2"><i class="fas fa-check-double"></i> ثبت و تایید اطلاعات احراز هویت</button></div>
+  </form>
+</div></div></div>
+{% endblock %}

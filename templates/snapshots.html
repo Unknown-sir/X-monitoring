@@ -1,1 +1,22 @@
-{% extends "base.html" %}{% block title %}اسنپ‌شات‌ها{% endblock %}{% block content %}<div class="card p-4"><h3>اسنپ‌شات‌های {{ server.name }}</h3><form method="POST" action="{{ url_for('snapshots_page', server_id=server.id) }}" class="d-flex gap-2 mb-3"><input type="text" name="name" class="form-control" placeholder="نام اسنپ‌شات" required><button class="btn btn-success">ایجاد</button></form><table class="table mb-0">{% for s in snapshots %}<tr><td>{{ s.name }}</td><td><form method="POST" action="{{ url_for('revert_snapshot_action', server_id=server.id, snap_id=s.id) }}"><button class="btn btn-sm btn-warning">بازگردانی</button></form></td><td><form method="POST" action="{{ url_for('delete_snapshot_action', server_id=server.id, snap_id=s.id) }}"><button class="btn btn-sm btn-danger">حذف</button></form></td></tr>{% endfor %}</table></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}اسنپ‌شات‌های {{ server.name }} | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4 anim-fade-up">
+  <div><h2 class="h4 fw-bold mb-1"><i class="fas fa-camera text-primary me-1"></i> مدیریت اسنپ‌شات‌های سرور: {{ server.name }}</h2><span class="small text-muted">VMID: {{ server.vmid }}</span></div>
+  <a href="{{ url_for('dashboard') }}" class="btn btn-sm btn-outline-secondary rounded-pill">بازگشت</a>
+</div>
+{% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}
+<div class="card p-4 mb-4"><form method="POST" action="{{ url_for('snapshots_page', server_id=server.id) }}" class="row g-3 align-items-end">
+  <div class="col-md-4"><label class="form-label small">نام اسنپ‌شات</label><input type="text" name="name" class="form-control form-control-sm font-mono" placeholder="before_update_1" required></div>
+  <div class="col-md-5"><label class="form-label small">توضیحات</label><input type="text" name="description" class="form-control form-control-sm"></div>
+  <div class="col-md-3 d-grid"><button type="submit" class="btn btn-success btn-sm rounded-3"><i class="fas fa-camera me-1"></i> گرفتن اسنپ‌شات</button></div>
+</form></div>
+<div class="card overflow-hidden"><div class="table-responsive"><table class="table align-middle mb-0">
+  <thead><tr><th>ID</th><th>نام</th><th>توضیحات</th><th>تاریخ ایجاد</th><th>وضعیت</th><th class="text-end">عملیات</th></tr></thead>
+  <tbody>
+    {% for snap in snapshots %}
+    <tr><td>#{{ snap.id }}</td><td><strong>{{ snap.name }}</strong></td><td class="small text-muted">{{ snap.description or "-" }}</td><td class="font-mono small">{{ snap.created_on or "-" }}</td><td><span class="badge bg-info-subtle">{{ snap.state or "Active" }}</span></td><td class="text-end"><div class="d-flex gap-2 justify-content-end"><form method="POST" action="{{ url_for('revert_snapshot_action', server_id=server.id, snap_id=snap.id) }}" onsubmit="return confirm('بازگردانی شود؟')"><button class="btn btn-sm btn-outline-warning rounded-pill">بازگردانی</button></form><form method="POST" action="{{ url_for('delete_snapshot_action', server_id=server.id, snap_id=snap.id) }}" onsubmit="return confirm('حذف شود؟')"><button class="btn btn-sm btn-outline-danger rounded-pill">حذف</button></form></div></td></tr>
+    {% else %}<tr><td colspan="6" class="text-center text-muted py-4">هیچ اسنپ‌شاتی ثبت نشده است.</td></tr>{% endfor %}
+  </tbody>
+</table></div></div>
+{% endblock %}

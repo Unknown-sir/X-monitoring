@@ -1,1 +1,86 @@
-{% extends "base.html" %}{% block title %}مدیریت پلن‌ها{% endblock %}{% block content %}<h2 class="h4 mb-3">مدیریت پلن‌ها و تعرفه‌ها</h2>{% if upgrade_msg %}<div class="alert alert-success">{{ upgrade_msg }}</div>{% endif %}<div class="card p-3 mb-3"><form method="POST" action="{{ url_for('manage_plans_page') }}" class="row g-2"><input type="hidden" name="form_type" value="upgrade_tariffs"><div class="col-md-2"><input type="number" name="upgrade_cpu_price" value="{{ settings.upgrade_cpu_price }}" class="form-control form-control-sm"></div><div class="col-md-2"><input type="number" name="upgrade_ram_price" value="{{ settings.upgrade_ram_price }}" class="form-control form-control-sm"></div><div class="col-md-2"><input type="number" name="upgrade_disk_price" value="{{ settings.upgrade_disk_price }}" class="form-control form-control-sm"></div><div class="col-md-2"><input type="number" name="traffic_tb_price" value="{{ settings.traffic_tb_price or 750000 }}" class="form-control form-control-sm"></div><div class="col-md-2"><input type="number" name="extra_ip_price" value="{{ settings.extra_ip_price or 340000 }}" class="form-control form-control-sm"></div><div class="col-md-2"><button class="btn btn-primary btn-sm w-100">ذخیره</button></div></form></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}مدیریت پلن‌ها و تعرفه‌های ارتقا | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4 anim-fade-up">
+  <div>
+    <h1 class="fw-extrabold mb-1" style="font-size: 1.35rem;"><i class="fas fa-tags text-gold me-1"></i> مدیریت پلن‌ها و تعرفه ارتقای منابع (CPU / RAM / SSD)</h1>
+    <span class="text-muted small">ویرایش پلن‌های فروشگاهی و تعیین قیمت هر واحد رم، هسته سی‌پی‌یو، هارد و تخفیف‌های مناسبتی</span>
+  </div>
+</div>
+{% if upgrade_msg %}<div class="alert alert-success"><i class="fas fa-check-circle me-1"></i> {{ upgrade_msg }}</div>{% endif %}
+
+<div class="card p-4 mb-4 anim-fade-up" style="border-color: var(--primary); box-shadow: var(--glow-violet);">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3 pb-2 border-bottom">
+    <h3 class="fw-bold m-0" style="font-size: 1.1rem;"><i class="fas fa-microchip text-primary me-1"></i> تعرفه‌های ارتقای منابع و موجودی کل هاست</h3>
+    <div class="d-flex flex-wrap gap-2 small font-mono">
+      <span class="badge bg-primary-subtle">CPU آزاد: {{ pool.free_cpu }} / {{ pool.max_cpu }}</span>
+      <span class="badge bg-info-subtle">RAM آزاد: {{ pool.free_ram_gb }} / {{ pool.max_ram_gb }} GB</span>
+      <span class="badge bg-success-subtle">SSD آزاد: {{ pool.free_disk_gb }} / {{ pool.max_disk_gb }} GB</span>
+    </div>
+  </div>
+  <form method="POST" action="{{ url_for('manage_plans_page') }}">
+    <input type="hidden" name="form_type" value="upgrade_tariffs">
+    <div class="row g-3">
+      <div class="col-12 col-md-4"><label class="form-label">هزینه هر ۱ هسته CPU اضافه (تومان)</label><input type="number" name="upgrade_cpu_price" value="{{ settings.upgrade_cpu_price }}" class="form-control font-mono text-gold" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">هزینه هر ۱ گیگابایت RAM اضافه (تومان)</label><input type="number" name="upgrade_ram_price" value="{{ settings.upgrade_ram_price }}" class="form-control font-mono text-gold" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">هزینه هر ۱ گیگابایت هارد SSD اضافه (تومان)</label><input type="number" name="upgrade_disk_price" value="{{ settings.upgrade_disk_price }}" class="form-control font-mono text-gold" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">ظرفیت کل CPU سرور میزبان (Core)</label><input type="number" name="max_cpu_pool" value="{{ settings.max_cpu_pool }}" class="form-control font-mono" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">ظرفیت کل RAM سرور میزبان (GB)</label><input type="number" name="max_ram_gb_pool" value="{{ settings.max_ram_gb_pool }}" class="form-control font-mono" required></div>
+      <div class="col-12 col-md-4"><label class="form-label">ظرفیت کل هارد SSD میزبان (GB)</label><input type="number" name="max_disk_gb_pool" value="{{ settings.max_disk_gb_pool }}" class="form-control font-mono" required></div>
+      <div class="col-12 col-md-6"><label class="form-label">قیمت هر ۱ ترابایت ترافیک اضافه (تومان)</label><input type="number" name="traffic_tb_price" value="{{ settings.traffic_tb_price or 750000 }}" class="form-control font-mono text-gold" required></div>
+      <div class="col-12 col-md-6"><label class="form-label">قیمت آی‌پی اضافه / تغییر IP (تومان)</label><input type="number" name="extra_ip_price" value="{{ settings.extra_ip_price or 340000 }}" class="form-control font-mono text-gold" required></div>
+
+      <div class="col-12 mt-2">
+        <div class="p-3 rounded" style="background: rgba(244, 63, 94, 0.08); border: 1px dashed rgba(244, 63, 94, 0.45);">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+            <span class="cc-promo-badge"><i class="fas fa-fire"></i> تخفیف مناسبتی ارتقای منابع، ترافیک و IP اضافه</span>
+            <label class="d-flex align-items-center gap-2 small fw-bold" style="cursor: pointer;"><input type="checkbox" name="addon_promo_active" value="1" {% if settings.addon_promo_active == '1' %}checked{% endif %} style="accent-color: #F43F5E;"><span>تخفیف افزودنی‌ها فعال باشد</span></label>
+          </div>
+          <div class="row g-2">
+            <div class="col-6 col-md-2"><label class="form-label small">CPU تخفیفی</label><input type="number" name="upgrade_cpu_promo_price" value="{{ settings.upgrade_cpu_promo_price or '' }}" class="form-control form-control-sm font-mono"></div>
+            <div class="col-6 col-md-2"><label class="form-label small">RAM تخفیفی</label><input type="number" name="upgrade_ram_promo_price" value="{{ settings.upgrade_ram_promo_price or '' }}" class="form-control form-control-sm font-mono"></div>
+            <div class="col-6 col-md-2"><label class="form-label small">SSD تخفیفی</label><input type="number" name="upgrade_disk_promo_price" value="{{ settings.upgrade_disk_promo_price or '' }}" class="form-control form-control-sm font-mono"></div>
+            <div class="col-6 col-md-2"><label class="form-label small">۱ ترا ترافیک</label><input type="number" name="traffic_tb_promo_price" value="{{ settings.traffic_tb_promo_price or '' }}" class="form-control form-control-sm font-mono"></div>
+            <div class="col-6 col-md-2"><label class="form-label small">IP تخفیفی</label><input type="number" name="extra_ip_promo_price" value="{{ settings.extra_ip_promo_price or '' }}" class="form-control form-control-sm font-mono"></div>
+            <div class="col-6 col-md-2"><label class="form-label small">تگ تخفیف</label><input type="text" name="addon_promo_label" value="{{ settings.addon_promo_label or 'تخفیف بلک فرایدی' }}" class="form-control form-control-sm"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="mt-3 text-end"><button type="submit" class="btn btn-primary rounded-pill px-4"><i class="fas fa-floppy-disk"></i> ذخیره تعرفه‌های ارتقا و ظرفیت</button></div>
+  </form>
+</div>
+
+<div class="card p-3 mb-4 anim-fade-up" style="border: 1px solid rgba(244, 63, 94, 0.45); background: linear-gradient(135deg, rgba(244, 63, 94, 0.10), rgba(139, 92, 246, 0.10));">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+    <div><span class="cc-promo-badge"><i class="fas fa-fire"></i> تخفیف مناسبتی (بلک فرایدی)</span><span class="small text-muted ms-2">فعال/غیرفعال‌سازی گروهی روی همه پلن‌ها</span></div>
+    <div class="d-flex gap-2">
+      <form method="POST" action="{{ url_for('manage_plans_page') }}" class="m-0"><input type="hidden" name="form_type" value="toggle_all_promo"><input type="hidden" name="promo_state" value="1"><button type="submit" class="btn btn-sm btn-success rounded-pill px-3"><i class="fas fa-bolt"></i> فعال‌سازی برای همه</button></form>
+      <form method="POST" action="{{ url_for('manage_plans_page') }}" class="m-0"><input type="hidden" name="form_type" value="toggle_all_promo"><input type="hidden" name="promo_state" value="0"><button type="submit" class="btn btn-sm btn-outline-danger rounded-pill px-3"><i class="fas fa-ban"></i> غیرفعال کردن همه</button></form>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3 anim-fade-up">
+  {% for plan in plans %}
+  <div class="col-12 col-md-6 col-xl-3"><div class="card p-3 h-100">
+    <div class="d-flex justify-content-between align-items-center mb-3"><span class="badge bg-purple">{{ plan.name_en }}</span><span class="font-mono small text-muted">کد: {{ plan.code }}</span></div>
+    <form method="POST" action="{{ url_for('manage_plans_page') }}" class="d-flex flex-column gap-2">
+      <input type="hidden" name="plan_id" value="{{ plan.id }}">
+      <div><label class="form-label">عنوان فارسی پلن</label><input type="text" name="name_fa" value="{{ plan.name_fa }}" class="form-control form-control-sm" required></div>
+      <div class="row g-2"><div class="col-6"><label class="form-label">CPU</label><input type="number" name="cpus" value="{{ plan.cpus }}" class="form-control form-control-sm font-mono" required></div><div class="col-6"><label class="form-label">RAM (GB)</label><input type="number" name="ram_gb" value="{{ plan.ram_gb }}" class="form-control form-control-sm font-mono" required></div></div>
+      <div class="row g-2"><div class="col-6"><label class="form-label">SSD (GB)</label><input type="number" name="disk_gb" value="{{ plan.disk_gb }}" class="form-control form-control-sm font-mono" required></div><div class="col-6"><label class="form-label">ترافیک (GiB)</label><input type="number" name="traffic_gib" value="{{ plan.traffic_gib|int }}" class="form-control form-control-sm font-mono" required></div></div>
+      <div><label class="form-label">قیمت اصلی ماهانه (تومان)</label><input type="number" name="price_toman" value="{{ plan.price_toman }}" class="form-control form-control-sm font-mono text-gold fw-bold" required></div>
+      <div class="p-2 rounded" style="background: rgba(244, 63, 94, 0.08); border: 1px dashed rgba(244, 63, 94, 0.35);">
+        <label class="form-label text-danger small mb-1"><i class="fas fa-fire"></i> قیمت تخفیف مناسبتی</label>
+        <input type="number" name="promo_price_toman" value="{{ plan.promo_price_toman or '' }}" class="form-control form-control-sm font-mono mb-2" placeholder="مثلاً 890000">
+        <label class="form-label small mb-1">متن تگ تخفیف</label>
+        <input type="text" name="promo_label" value="{{ plan.promo_label or 'تخفیف بلک فرایدی' }}" class="form-control form-control-sm mb-2">
+        <label class="d-flex align-items-center gap-2 small" style="cursor: pointer;"><input type="checkbox" name="promo_active" value="1" {% if plan.promo_active %}checked{% endif %} style="accent-color: #F43F5E;"><span>تخفیف فعال باشد</span></label>
+      </div>
+      <button type="submit" class="btn btn-sm btn-primary rounded-pill mt-2"><i class="fas fa-save"></i> ذخیره پلن</button>
+    </form>
+  </div></div>
+  {% endfor %}
+</div>
+{% endblock %}

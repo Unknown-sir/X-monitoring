@@ -1,1 +1,111 @@
-{% extends "base.html" %}{% block title %}تیکت #{{ ticket.id }}{% endblock %}{% block content %}<h2 class="h4 mb-3">#{{ ticket.id }} — {{ ticket.subject }}</h2><div class="card p-3 mb-3">{% for m in messages %}<div class="cc-msg-bubble mb-2 {{ 'cc-msg-admin' if m.sender_role=='admin' else 'cc-msg-user' }}"><strong>{{ m.sender_badge }} ({{ m.sender_name }})</strong><div>{{ m.message }}</div></div>{% endfor %}</div><form method="POST" action="{{ url_for('ticket_detail_page', ticket_id=ticket.id) }}" class="card p-3"><input type="hidden" name="form_action" value="reply"><textarea name="message" rows="3" class="form-control mb-2" required></textarea><button class="btn btn-primary rounded-pill">ارسال پاسخ</button></form>{% endblock %}
+{% extends "base.html" %}
+{% block title %}تیکت #{{ ticket.id }} — {{ ticket.subject }} | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4 anim-fade-up">
+  <div class="d-flex align-items-center gap-2 flex-wrap">
+    <span class="badge bg-purple font-mono" style="font-size: 0.9rem;">#{{ ticket.id }}</span>
+    <h1 class="fw-extrabold m-0" style="font-size: 1.25rem;">{{ ticket.subject }}</h1>
+    <span class="badge bg-info-subtle">{{ ticket.dept_label }}</span>
+    <span class="badge bg-primary-subtle">اولویت: {{ ticket.prio_label }}</span>
+  </div>
+  <div class="d-flex gap-2">
+    {% if ticket.status != 'closed' %}
+    <form method="POST" action="{{ url_for('ticket_detail_page', ticket_id=ticket.id) }}" class="m-0"><input type="hidden" name="form_action" value="close_ticket"><button type="submit" class="btn btn-sm btn-outline-warning rounded-pill"><i class="fas fa-lock"></i> بستن تیکت</button></form>
+    {% else %}
+    <form method="POST" action="{{ url_for('ticket_detail_page', ticket_id=ticket.id) }}" class="m-0"><input type="hidden" name="form_action" value="reopen_ticket"><button type="submit" class="btn btn-sm btn-outline-primary rounded-pill"><i class="fas fa-lock-open"></i> بازگشایی</button></form>
+    {% endif %}
+    <a href="{{ url_for('admin_tickets_page') if is_staff else url_for('tickets_page') }}" class="btn btn-sm btn-outline-secondary rounded-pill"><i class="fas fa-arrow-right"></i> بازگشت</a>
+  </div>
+</div>
+
+<div class="row g-4 anim-fade-up">
+  <div class="col-12 {% if is_staff %}col-xl-8{% else %}col-xl-12{% endif %}">
+    <div class="card p-4 mb-4">
+      <div class="cc-chat-thread">
+        {% for m in messages %}
+        <div class="cc-msg-bubble {% if m.sender_role == 'admin' %}cc-msg-admin{% else %}cc-msg-user{% endif %}">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2 pb-2 border-bottom">
+            <div class="d-flex align-items-center gap-2">
+              {% if m.sender_role == 'admin' %}<span class="badge bg-purple"><i class="fas fa-headset"></i> {{ m.sender_badge }}</span><span class="small text-muted font-mono">({{ m.sender_name }})</span>
+              {% else %}<span class="badge bg-info-subtle"><i class="fas fa-user"></i> مشتری ({{ m.sender_name }})</span>{% endif %}
+            </div>
+            <span class="small font-mono text-muted" style="font-size: 0.75rem;">{{ m.created_at }}</span>
+          </div>
+          <div class="small" style="white-space: pre-wrap; line-height: 1.75;">{{ m.message }}</div>
+          {% if m.attachment_filename %}<div class="mt-3 pt-2 border-top"><a href="{{ url_for('static', filename='uploads/receipts/' ~ m.attachment_filename) }}" target="_blank" class="btn btn-sm btn-outline-primary"><i class="fas fa-paperclip"></i> مشاهده پیوست</a></div>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="card p-4">
+      <h3 class="fw-bold mb-3" style="font-size: 1.05rem;"><i class="fas fa-reply text-primary me-1"></i> ارسال پاسخ</h3>
+      {% if is_staff %}
+      <div class="mb-3 d-flex flex-wrap gap-2">
+        <button type="button" class="cc-canned-chip" onclick="insertCanned('سلام؛ سرور مجازی شما بررسی شد و ارتباط شبکه پایدار است.')">✅ رفع مشکل فنی</button>
+        <button type="button" class="cc-canned-chip" onclick="insertCanned('سلام؛ فیش واریزی شما تایید شد و حساب شما شارژ گردید.')">💳 تایید فیش</button>
+        <button type="button" class="cc-canned-chip" onclick="insertCanned('سلام؛ آی‌پی جدید اختصاص یافت و در Netplan فعال شد.')">🌐 تخصیص IP جدید</button>
+      </div>
+      {% endif %}
+      <form method="POST" action="{{ url_for('ticket_detail_page', ticket_id=ticket.id) }}" enctype="multipart/form-data" class="d-flex flex-column gap-3">
+        <input type="hidden" name="form_action" value="reply">
+        {% if is_staff %}
+        <div class="row g-2">
+          <div class="col-md-6"><select name="sender_badge" class="form-select form-select-sm"><option value="پشتیبانی فنی آیرون کور کلود">پشتیبانی فنی آیرون کور کلود</option><option value="واحد فروش آیرون کور کلود">واحد فروش</option><option value="امور مالی آیرون کور کلود">امور مالی</option><option value="مدیریت آیرون کور کلود">مدیریت</option></select></div>
+          <div class="col-md-6"><select name="next_status" class="form-select form-select-sm"><option value="answered" selected>پاسخ داده شده</option><option value="pending">در حال بررسی</option><option value="closed">بسته</option></select></div>
+        </div>
+        {% endif %}
+        <textarea id="ticketReplyBox" name="message" rows="4" class="form-control" placeholder="متن پاسخ خود را بنویسید..." required></textarea>
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+          <input type="file" name="attachment_file" accept=".jpg,.jpeg,.png,.webp" class="form-control form-control-sm" style="max-width: 230px;">
+          <button type="submit" class="btn btn-primary rounded-pill px-4"><i class="fas fa-paper-plane"></i> ارسال پاسخ</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  {% if is_staff and customer_crm %}
+  <div class="col-12 col-xl-4">
+    <div class="d-flex flex-column gap-3">
+      <div class="card p-3">
+        <div class="d-flex justify-content-between mb-2 pb-2 border-bottom"><span class="fw-bold small"><i class="fas fa-id-card text-primary me-1"></i> پرونده مشتری (CRM)</span><span class="badge bg-primary-subtle font-mono">UID #{{ customer_crm.user_id }}</span></div>
+        <div class="d-flex flex-column gap-2 small">
+          <div class="d-flex justify-content-between"><span class="text-muted">نام کاربری:</span><strong class="font-mono">{{ customer_crm.username }}</strong></div>
+          <div class="d-flex justify-content-between"><span class="text-muted">کیف پول:</span><strong class="font-mono text-gold">{{ "{:,}".format(customer_crm.wallet_balance) }} تومان</strong></div>
+          <div class="d-flex justify-content-between"><span class="text-muted">تلگرام:</span><span class="font-mono">{{ customer_crm.telegram_chat_id or 'ثبت نشده' }}</span></div>
+        </div>
+      </div>
+      <div class="card p-3">
+        <div class="fw-bold small mb-2 pb-2 border-bottom"><i class="fas fa-sliders text-gold me-1"></i> ارجاع و یادداشت محرمانه</div>
+        <form method="POST" action="{{ url_for('ticket_detail_page', ticket_id=ticket.id) }}" class="d-flex flex-column gap-2">
+          <input type="hidden" name="form_action" value="update_meta">
+          <div class="row g-2">
+            <div class="col-6"><select name="department" class="form-select form-select-sm"><option value="technical" {% if ticket.department == 'technical' %}selected{% endif %}>فنی</option><option value="sales" {% if ticket.department == 'sales' %}selected{% endif %}>فروش</option><option value="billing" {% if ticket.department == 'billing' %}selected{% endif %}>مالی</option><option value="management" {% if ticket.department == 'management' %}selected{% endif %}>مدیریت</option></select></div>
+            <div class="col-6"><select name="priority" class="form-select form-select-sm"><option value="low" {% if ticket.priority == 'low' %}selected{% endif %}>عادی</option><option value="medium" {% if ticket.priority == 'medium' %}selected{% endif %}>متوسط</option><option value="high" {% if ticket.priority == 'high' %}selected{% endif %}>فوری</option><option value="urgent" {% if ticket.priority == 'urgent' %}selected{% endif %}>بحرانی</option></select></div>
+          </div>
+          <select name="status" class="form-select form-select-sm"><option value="open" {% if ticket.status == 'open' %}selected{% endif %}>باز</option><option value="pending" {% if ticket.status == 'pending' %}selected{% endif %}>در حال بررسی</option><option value="answered" {% if ticket.status == 'answered' %}selected{% endif %}>پاسخ داده شده</option><option value="closed" {% if ticket.status == 'closed' %}selected{% endif %}>بسته</option></select>
+          <textarea name="internal_note" rows="2" class="form-control form-control-sm" placeholder="یادداشت داخلی...">{{ ticket.internal_note }}</textarea>
+          <button type="submit" class="btn btn-sm btn-outline-primary w-100">ذخیره وضعیت</button>
+        </form>
+      </div>
+      <div class="card p-3">
+        <div class="fw-bold small mb-2 pb-2 border-bottom"><i class="fas fa-server text-info me-1"></i> سرورهای مشتری ({{ customer_crm.servers|length }})</div>
+        {% for cs in customer_crm.servers %}
+        <div class="p-2 rounded small mb-2" style="background: rgba(12,12,29,0.55); border: 1px solid var(--border-subtle);">
+          <div class="d-flex justify-content-between"><strong class="font-mono">{{ cs.name }}</strong><span class="badge {% if cs.is_suspended %}bg-danger-subtle{% elif cs.active %}bg-success-subtle{% else %}bg-warning-subtle{% endif %}">{% if cs.is_suspended %}مسدود{% elif cs.active %}آنلاین{% else %}خاموش{% endif %}</span></div>
+          <div class="d-flex justify-content-between text-muted font-mono mt-1" style="font-size: 0.75rem;"><span>{{ cs.ip }}</span><span>{{ "%.1f"|format(cs.usage) }} / {{ '∞' if (cs.billing_type == 'hourly' or not cs.limit) else ("%.0f"|format(cs.limit) ~ ' GiB') }}</span></div>
+        </div>
+        {% else %}<div class="small text-muted text-center py-2">سروری ثبت نشده است.</div>{% endfor %}
+      </div>
+      <div class="card p-3">
+        <div class="d-flex justify-content-between mb-2 pb-2 border-bottom"><span class="fw-bold small"><i class="fas fa-receipt text-warning me-1"></i> فیش‌های اخیر</span><a href="{{ url_for('admin_payments_page') }}" class="small">همه</a></div>
+        {% for cp in customer_crm.payments %}
+        <div class="d-flex justify-content-between small mb-1"><span>#{{ cp.id }} {{ cp.title[:20] }}</span><span class="font-mono text-gold">{{ "{:,}".format(cp.amount) }}</span></div>
+        {% else %}<div class="small text-muted text-center py-2">فیشی ثبت نشده است.</div>{% endfor %}
+      </div>
+    </div>
+  </div>
+  {% endif %}
+</div>
+<script>function insertCanned(txt) { const box = document.getElementById("ticketReplyBox"); if (box) { box.value = txt; box.focus(); } }</script>
+{% endblock %}

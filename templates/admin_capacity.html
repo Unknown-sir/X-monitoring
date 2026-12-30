@@ -1,1 +1,92 @@
-{% extends "base.html" %}{% block title %}ظرفیت منابع{% endblock %}{% block content %}<h2 class="h4 mb-3">مدیریت ظرفیت منابع و موجودی فروش</h2>{% if success_msg %}<div class="alert alert-success">{{ success_msg }}</div>{% endif %}<div class="card p-3 mb-3">آی‌پی قابل فروش: <strong>{{ cap.sellable_ips }}</strong> | CPU آزاد: <strong>{{ cap.totals.remaining_cpu }}</strong> | RAM آزاد: <strong>{{ cap.totals.remaining_ram_gb }} GB</strong> | SSD آزاد: <strong>{{ cap.totals.remaining_disk_gb }} GB</strong></div><div class="card p-3"><form method="POST" action="{{ url_for('admin_capacity_page') }}" class="row g-2"><input type="hidden" name="action" value="update_policy"><div class="col-md-3"><input type="number" name="capacity_reserved_ips" value="{{ sys_cfg.capacity_reserved_ips }}" class="form-control form-control-sm"></div><div class="col-md-3"><input type="number" step="0.1" name="capacity_cpu_overcommit" value="{{ sys_cfg.capacity_cpu_overcommit }}" class="form-control form-control-sm"></div><div class="col-md-4"><label><input type="checkbox" name="capacity_enforce_stock" value="1" {% if sys_cfg.capacity_enforce_stock=='1' %}checked{% endif %}> کنترل موجودی</label> <label><input type="checkbox" name="capacity_sales_paused" value="1" {% if sys_cfg.capacity_sales_paused=='1' %}checked{% endif %}> توقف فروش</label></div><div class="col-md-2"><button class="btn btn-primary btn-sm w-100">ذخیره</button></div></form></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}مدیریت ظرفیت منابع و موجودی فروش | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4 anim-fade-up">
+  <div>
+    <h1 class="fw-extrabold m-0" style="font-size: 1.35rem;"><i class="fas fa-gauge-high text-primary me-1"></i> مدیریت ظرفیت منابع ESXi و موجودی فروش</h1>
+    <p class="small text-muted mb-0 mt-1">محاسبه لحظه‌ای منابع باقی‌مانده هر هاست (با کسر سرورهای فعال) و تعیین خودکار موجودی فروش با <strong>اولویت تعداد آی‌پی آزاد</strong></p>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <a href="{{ url_for('esxi_hosts_page') }}" class="btn btn-sm btn-outline-info rounded-pill px-3"><i class="fas fa-microchip me-1"></i> هاست‌های ESXi</a>
+    <a href="{{ url_for('ip_pool_page') }}" class="btn btn-sm btn-outline-success rounded-pill px-3"><i class="fas fa-sitemap me-1"></i> بانک آی‌پی</a>
+    <a href="{{ url_for('admin_dashboard') }}" class="btn btn-sm btn-outline-secondary rounded-pill px-3"><i class="fas fa-arrow-right me-1"></i> داشبورد مدیریت</a>
+  </div>
+</div>
+
+{% if success_msg %}<div class="alert alert-success"><i class="fas fa-check-circle me-1"></i> {{ success_msg }}</div>{% endif %}
+{% if error_msg %}<div class="alert alert-danger"><i class="fas fa-circle-exclamation me-1"></i> {{ error_msg }}</div>{% endif %}
+{% if cap.sales_paused %}<div class="alert alert-warning d-flex align-items-center gap-2"><i class="fas fa-pause-circle fs-5"></i><div><strong>فروش سرور جدید موقتاً متوقف است!</strong></div></div>{% endif %}
+
+<div class="row g-3 mb-4 anim-fade-up">
+  <div class="col-6 col-xl-3"><div class="card p-3 h-100" style="border: 1px solid rgba(16, 185, 129, 0.4);"><div class="d-flex justify-content-between mb-2"><span class="small text-muted">آی‌پی قابل فروش</span><i class="fas fa-network-wired text-success"></i></div><div class="fs-3 fw-extrabold font-mono text-success">{{ cap.sellable_ips }}</div><div class="small text-muted mt-1">آزاد: {{ cap.free_ips }} • رزرو: {{ cap.reserved_ips }} • کل: {{ cap.total_ips }}</div></div></div>
+  <div class="col-6 col-xl-3"><div class="card p-3 h-100"><div class="d-flex justify-content-between mb-2"><span class="small text-muted">CPU باقی‌مانده</span><i class="fas fa-microchip text-primary"></i></div><div class="fs-3 fw-extrabold font-mono text-primary">{{ cap.totals.remaining_cpu }} <span class="fs-6 fw-normal text-muted">Core</span></div><div class="small text-muted mt-1">مصرف: {{ cap.totals.used_cpu }} از {{ cap.totals.allocatable_cpu }} (ضریب {{ cap.cpu_overcommit }}x)</div></div></div>
+  <div class="col-6 col-xl-3"><div class="card p-3 h-100"><div class="d-flex justify-content-between mb-2"><span class="small text-muted">رم (RAM) باقی‌مانده</span><i class="fas fa-memory text-info"></i></div><div class="fs-3 fw-extrabold font-mono text-info">{{ cap.totals.remaining_ram_gb }} <span class="fs-6 fw-normal text-muted">GB</span></div><div class="small text-muted mt-1">مصرف: {{ cap.totals.used_ram_gb }} از {{ cap.totals.allocatable_ram_gb }} GB</div></div></div>
+  <div class="col-6 col-xl-3"><div class="card p-3 h-100"><div class="d-flex justify-content-between mb-2"><span class="small text-muted">دیسک باقی‌مانده</span><i class="fas fa-hard-drive text-warning"></i></div><div class="fs-3 fw-extrabold font-mono text-warning">{{ cap.totals.remaining_disk_gb }} <span class="fs-6 fw-normal text-muted">GB</span></div><div class="small text-muted mt-1">مصرف: {{ cap.totals.used_disk_gb }} از {{ cap.totals.allocatable_disk_gb }} GB</div></div></div>
+</div>
+
+<div class="card mb-4 p-3 anim-fade-up">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3"><h5 class="fw-bold m-0"><i class="fas fa-boxes-stacked text-gold me-1"></i> محاسبه لحظه‌ای موجودی فروش به تفکیک پلن</h5><span class="badge bg-primary-subtle font-mono">min(آی‌پی، سخت‌افزار)</span></div>
+  <div class="table-responsive"><table class="table align-middle mb-0">
+    <thead><tr><th>نام پلن</th><th>مشخصات</th><th class="text-center">CPU</th><th class="text-center">RAM</th><th class="text-center">SSD</th><th class="text-center">سخت‌افزار</th><th class="text-center">آی‌پی</th><th>گلوگاه</th><th class="text-center">موجودی</th></tr></thead>
+    <tbody>
+      {% for row in cap.plan_rows %}
+      <tr>
+        <td class="fw-bold">{{ row.name_fa }}</td><td class="small font-mono text-muted">{{ row.cpus }}C / {{ row.ram_gb }}G / {{ row.disk_gb }}G</td>
+        <td class="text-center font-mono">{{ row.max_by_cpu }}</td><td class="text-center font-mono">{{ row.max_by_ram }}</td><td class="text-center font-mono">{{ row.max_by_disk }}</td>
+        <td class="text-center font-mono text-info fw-bold">{{ row.max_by_hw }}</td><td class="text-center font-mono text-success fw-bold">{{ row.sellable_ips }}</td>
+        <td class="small">{{ row.bottleneck_fa }}</td>
+        <td class="text-center"><span class="badge {% if row.stock_count > 0 %}bg-success{% else %}bg-danger{% endif %} font-mono px-3">{{ row.stock_count }} عدد</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+</div>
+
+<div class="card mb-4 p-3 anim-fade-up">
+  <h5 class="fw-bold mb-3"><i class="fas fa-sliders text-info me-1"></i> تنظیمات کلی فروش، رزرو آی‌پی و کنترل موجودی</h5>
+  <form method="POST" action="{{ url_for('admin_capacity_page') }}" class="row g-3 align-items-end">
+    <input type="hidden" name="action" value="update_policy">
+    <div class="col-md-3"><label class="form-label small text-muted">تعداد آی‌پی رزرو</label><input type="number" min="0" name="capacity_reserved_ips" class="form-control form-control-sm font-mono" value="{{ sys_cfg.capacity_reserved_ips }}"></div>
+    <div class="col-md-3"><label class="form-label small text-muted">ضریب Overcommit CPU</label><input type="number" step="0.1" min="0.5" max="8.0" name="capacity_cpu_overcommit" class="form-control form-control-sm font-mono" value="{{ sys_cfg.capacity_cpu_overcommit }}"></div>
+    <div class="col-md-6 d-flex flex-wrap gap-3">
+      <label class="form-check form-switch mb-0"><input class="form-check-input" type="checkbox" name="capacity_enforce_stock" value="1" {% if sys_cfg.capacity_enforce_stock == '1' %}checked{% endif %}><span class="form-check-label small">جلوگیری از خرید هنگام اتمام</span></label>
+      <label class="form-check form-switch mb-0"><input class="form-check-input" type="checkbox" name="capacity_show_stock_count" value="1" {% if sys_cfg.capacity_show_stock_count == '1' %}checked{% endif %}><span class="form-check-label small">نمایش عدد موجودی</span></label>
+      <label class="form-check form-switch mb-0"><input class="form-check-input" type="checkbox" name="capacity_sales_paused" value="1" {% if sys_cfg.capacity_sales_paused == '1' %}checked{% endif %}><span class="form-check-label small text-warning fw-bold">توقف موقت کل فروش</span></label>
+    </div>
+    <div class="col-12 text-end"><button type="submit" class="btn btn-sm btn-primary rounded-pill px-4"><i class="fas fa-save me-1"></i> ذخیره سیاست‌ها</button></div>
+  </form>
+</div>
+
+{% for h in cap.hosts %}
+<div class="card p-3 mb-3 anim-fade-up">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div><span class="fw-bold fs-6">{{ h.name }}</span> <span class="small text-muted font-mono ms-2">({{ h.ip }}:{{ h.port }} • {{ h.default_datastore }})</span> <span class="badge bg-primary-subtle ms-2 font-mono">{{ h.vm_count }} سرور فعال</span></div>
+    <div class="d-flex align-items-center gap-2"><span id="detect_status_{{ h.id }}" class="small text-muted"></span><button type="button" class="btn btn-sm btn-outline-info rounded-pill" onclick="detectHostCapacity({{ h.id }})"><i class="fas fa-wand-magic-sparkles me-1"></i> خواندن خودکار از ESXi</button></div>
+  </div>
+  <div class="row g-3 mb-3">
+    <div class="col-md-4"><div class="d-flex justify-content-between small mb-1"><span>CPU</span><span class="font-mono">{{ h.remaining_cpu }} / {{ h.allocatable_cpu }} Core</span></div><div class="progress"><div class="progress-bar" style="width: {{ h.cpu_pct }}%;"></div></div></div>
+    <div class="col-md-4"><div class="d-flex justify-content-between small mb-1"><span>RAM</span><span class="font-mono">{{ h.remaining_ram_gb }} / {{ h.allocatable_ram_gb }} GB</span></div><div class="progress"><div class="progress-bar bg-info" style="width: {{ h.ram_pct }}%;"></div></div></div>
+    <div class="col-md-4"><div class="d-flex justify-content-between small mb-1"><span>SSD</span><span class="font-mono">{{ h.remaining_disk_gb }} / {{ h.allocatable_disk_gb }} GB</span></div><div class="progress"><div class="progress-bar bg-warning" style="width: {{ h.disk_pct }}%;"></div></div></div>
+  </div>
+  <form method="POST" action="{{ url_for('admin_capacity_page') }}" class="row g-2 align-items-end pt-2 border-top">
+    <input type="hidden" name="action" value="update_host_capacity"><input type="hidden" name="host_id" value="{{ h.id }}">
+    <div class="col-6 col-md-2"><label class="form-label small text-muted mb-1">کل CPU</label><input type="number" min="0" name="total_cpu_cores" class="form-control form-control-sm font-mono" value="{{ h.total_cpu_cores }}"></div>
+    <div class="col-6 col-md-2"><label class="form-label small text-muted mb-1">کل RAM (GB)</label><input type="number" min="0" name="total_ram_gb" class="form-control form-control-sm font-mono" value="{{ h.total_ram_gb }}"></div>
+    <div class="col-6 col-md-2"><label class="form-label small text-muted mb-1">کل SSD (GB)</label><input type="number" min="0" name="total_disk_gb" class="form-control form-control-sm font-mono" value="{{ h.total_disk_gb }}"></div>
+    <div class="col-4 col-md-1"><label class="form-label small text-muted mb-1">رزرو C</label><input type="number" min="0" name="reserved_cpu_cores" class="form-control form-control-sm font-mono" value="{{ h.reserved_cpu_cores }}"></div>
+    <div class="col-4 col-md-1"><label class="form-label small text-muted mb-1">رزرو R</label><input type="number" min="0" name="reserved_ram_gb" class="form-control form-control-sm font-mono" value="{{ h.reserved_ram_gb }}"></div>
+    <div class="col-4 col-md-1"><label class="form-label small text-muted mb-1">رزرو D</label><input type="number" min="0" name="reserved_disk_gb" class="form-control form-control-sm font-mono" value="{{ h.reserved_disk_gb }}"></div>
+    <div class="col-6 col-md-1"><label class="form-check form-switch mb-1"><input class="form-check-input" type="checkbox" name="sales_enabled" value="1" {% if h.sales_enabled %}checked{% endif %}><span class="small">فروش</span></label></div>
+    <div class="col-6 col-md-2 d-grid"><button type="submit" class="btn btn-sm btn-success rounded-3">ذخیره ظرفیت</button></div>
+  </form>
+</div>
+{% else %}
+<div class="card p-4 text-center text-muted">هیچ هاست ESXi ثبت نشده است.</div>
+{% endfor %}
+<script>
+function detectHostCapacity(hostId) {
+  const st = document.getElementById('detect_status_' + hostId); st.className = 'small text-warning'; st.textContent = 'در حال اتصال به ESXi...';
+  fetch('/admin/capacity/detect/' + hostId, { method: 'POST' }).then(r => r.json()).then(d => { st.className = d.success ? 'small text-success fw-bold' : 'small text-danger'; st.textContent = d.message || 'خطا'; if (d.success) setTimeout(() => window.location.reload(), 900); }).catch(() => { st.className = 'small text-danger'; st.textContent = 'خطای ارتباط'; });
+}
+</script>
+{% endblock %}

@@ -1,22 +1,61 @@
 {% extends "base.html" %}
 {% block title %}تیکت و پشتیبانی | آیرون کور کلود{% endblock %}
 {% block content %}
-<h1 class="fw-extrabold mb-4" style="font-size:1.35rem;">مرکز تیکت و پشتیبانی</h1>
-<div class="row g-4">
-  <div class="col-xl-4"><div class="card p-4">
-    {% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4 anim-fade-up">
+  <div><h1 class="fw-extrabold m-0" style="font-size: 1.35rem;"><i class="fas fa-headset text-primary me-1"></i> مرکز پشتیبانی، فروش و امور مالی</h1></div>
+  {% if session.get('role') in ['admin', 'owner'] %}<a href="{{ url_for('admin_tickets_page') }}" class="btn btn-sm btn-primary rounded-pill px-3"><i class="fas fa-sliders"></i> ورود به پنل مدیریت تیکت‌ها</a>{% endif %}
+</div>
+<div class="row g-4 anim-fade-up">
+  <div class="col-12 col-xl-4"><div class="card p-4 h-100">
+    <h3 class="fw-bold mb-3" style="font-size: 1.1rem;"><i class="fas fa-plus-circle text-primary me-1"></i> ثبت تیکت جدید</h3>
+    {% if error_msg %}<div class="alert alert-danger py-2 small mb-3">{{ error_msg }}</div>{% endif %}
     <form method="POST" action="{{ url_for('tickets_page') }}" enctype="multipart/form-data" class="d-flex flex-column gap-3">
-      {% if has_perm('tickets_reply') and all_users %}<select name="target_user_id" class="form-select form-select-sm"><option value="">— حساب خودم —</option>{% for u in all_users %}<option value="{{ u.id }}">{{ u.username }}</option>{% endfor %}</select>{% endif %}
-      <input type="text" name="subject" class="form-control" placeholder="موضوع تیکت" required>
-      <select name="department" class="form-select form-select-sm"><option value="technical">پشتیبانی فنی</option><option value="sales">فروش</option><option value="billing">مالی</option></select>
-      <select name="server_id" class="form-select form-select-sm"><option value="">— عمومی —</option>{% for s in user_servers %}<option value="{{ s.id }}">{{ s.name }} ({{ s.ip }})</option>{% endfor %}</select>
-      <textarea name="message" rows="4" class="form-control" placeholder="متن پیام..." required></textarea>
-      <input type="text" name="website_hp" style="position:absolute;left:-9999px;">
-      <div class="d-flex gap-2 align-items-center"><img id="tktCaptchaImg" src="{{ url_for('captcha_svg', scope='ticket') }}" style="height:44px;border-radius:8px;cursor:pointer;" onclick="refreshTktCaptcha()"><input type="text" name="captcha_code" class="form-control font-mono" placeholder="کد امنیتی" required></div>
-      <button type="submit" class="btn btn-primary rounded-pill">ثبت تیکت</button>
+      {% if has_perm('tickets_reply') and all_users %}
+      <div class="p-2 rounded" style="background: rgba(139, 92, 246, 0.14); border: 1px solid var(--primary);">
+        <label class="form-label text-gold mb-1">ارسال تیکت به مشتری</label>
+        <select name="target_user_id" class="form-select form-select-sm"><option value="">— ثبت برای حساب خودم —</option>{% for u in all_users %}<option value="{{ u.id }}">{{ u.username }} {% if u.full_name %}({{ u.full_name }}){% endif %}</option>{% endfor %}</select>
+      </div>
+      {% endif %}
+      <div><label class="form-label">موضوع تیکت</label><input type="text" name="subject" class="form-control" required></div>
+      <div class="row g-2">
+        <div class="col-6"><label class="form-label">بخش</label><select name="department" class="form-select form-select-sm"><option value="technical" selected>فنی</option><option value="sales">فروش</option><option value="billing">مالی</option><option value="management">مدیریت</option></select></div>
+        <div class="col-6"><label class="form-label">اولویت</label><select name="priority" class="form-select form-select-sm"><option value="low">عادی</option><option value="medium" selected>متوسط</option><option value="high">فوری</option><option value="urgent">بحرانی</option></select></div>
+      </div>
+      <div><label class="form-label">سرور مرتبط</label><select name="server_id" class="form-select form-select-sm"><option value="">— عمومی —</option>{% for s in user_servers %}<option value="{{ s.id }}">{{ s.name }} ({{ s.ip }})</option>{% endfor %}</select></div>
+      <div><label class="form-label">متن پیام</label><textarea name="message" rows="4" class="form-control" required></textarea></div>
+      <div><label class="form-label">پیوست تصویر</label><input type="file" name="attachment_file" accept=".jpg,.jpeg,.png,.webp" class="form-control form-control-sm"></div>
+      <div style="position:absolute;left:-9999px;opacity:0;height:0;overflow:hidden;"><input type="text" name="website_hp" tabindex="-1" autocomplete="off"></div>
+      <div>
+        <label class="form-label"><i class="fas fa-shield-halved text-primary me-1"></i> کد امنیتی (کپچا)</label>
+        <div class="d-flex align-items-center gap-2">
+          <img id="tktCaptchaImg" src="{{ url_for('captcha_svg', scope='ticket') }}" style="height:44px;border-radius:10px;border:1px solid var(--border-color);cursor:pointer;" onclick="refreshTktCaptcha()">
+          <button type="button" class="btn btn-sm btn-outline-secondary" style="height:44px;padding:0 11px;" onclick="refreshTktCaptcha()"><i class="fas fa-rotate-right"></i></button>
+          <input type="text" name="captcha_code" class="form-control font-mono text-center fw-bold" placeholder="کد" maxlength="6" autocomplete="off" dir="ltr" required style="letter-spacing:3px;text-transform:uppercase;">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary rounded-pill py-2 mt-1"><i class="fas fa-paper-plane"></i> ثبت و ارسال تیکت</button>
     </form>
   </div></div>
-  <div class="col-xl-8"><div class="card p-4"><table class="table small mb-0"><thead><tr><th>#</th><th>موضوع</th><th>واحد</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody>{% for t in tickets %}<tr><td>#{{ t.id }}</td><td><a href="{{ url_for('ticket_detail_page', ticket_id=t.id) }}">{{ t.subject }}</a></td><td>{{ t.dept_label }}</td><td>{{ t.status }}</td><td><a href="{{ url_for('ticket_detail_page', ticket_id=t.id) }}" class="btn btn-sm btn-outline-primary rounded-pill">مشاهده</a></td></tr>{% else %}<tr><td colspan="5" class="text-center text-muted py-4">تیکتی ثبت نشده است.</td></tr>{% endfor %}</tbody></table></div></div>
+  <div class="col-12 col-xl-8"><div class="card p-4 h-100">
+    <h3 class="fw-bold mb-3" style="font-size: 1.1rem;"><i class="fas fa-inbox text-gold me-1"></i> تیکت‌های من</h3>
+    {% if tickets %}
+    <div class="table-responsive"><table class="table small mb-0">
+      <thead><tr><th>#</th><th>موضوع و سرور</th><th>واحد</th><th>وضعیت</th><th>بروزرسانی</th><th>گفتگو</th></tr></thead>
+      <tbody>
+        {% for t in tickets %}
+        <tr>
+          <td class="font-mono fw-bold">#{{ t.id }}</td>
+          <td><a href="{{ url_for('ticket_detail_page', ticket_id=t.id) }}" class="fw-bold">{{ t.subject }}</a>{% if t.server_name %}<div class="small text-info font-mono">{{ t.server_name }} ({{ t.server_ip }})</div>{% endif %}</td>
+          <td><span class="badge bg-primary-subtle">{{ t.dept_label }}</span></td>
+          <td><span class="badge bg-info-subtle">{{ t.status }}</span></td>
+          <td class="font-mono text-muted" style="font-size: 0.75rem;">{{ t.updated_at }}</td>
+          <td><a href="{{ url_for('ticket_detail_page', ticket_id=t.id) }}" class="btn btn-sm btn-outline-primary rounded-pill">مشاهده</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}<div class="text-center text-muted p-5">هنوز تیکتی ثبت نکرده‌اید.</div>{% endif %}
+  </div></div>
 </div>
-<script>function refreshTktCaptcha(){ const img=document.getElementById("tktCaptchaImg"); if(img) img.src="{{ url_for('captcha_svg', scope='ticket') }}?t="+Date.now(); }</script>
+<script>function refreshTktCaptcha() { const img = document.getElementById("tktCaptchaImg"); if (img) img.src = "{{ url_for('captcha_svg', scope='ticket') }}?t=" + Date.now(); }</script>
 {% endblock %}

@@ -2277,12 +2277,41 @@ def admin_tickets_page():
             conn.commit()
             conn.close()
             return redirect(url_for("ticket_detail_page", ticket_id=tid))
-    c.execute("SELECT t.id, t.user_id, t.username, t.subject, t.message, t.admin_reply, t.status, t.department, t.priority, t.server_id, t.internal_note, t.created_at, t.updated_at, s.name, s.ip, u.wallet_balance FROM web_tickets t LEFT JOIN servers s ON t.server_id = s.id LEFT JOIN users u ON t.user_id = u.id ORDER BY t.id DESC")
+    f_status = request.args.get("status", "all").strip()
+    f_dept = request.args.get("dept", "all").strip()
+    f_prio = request.args.get("priority", "all").strip()
+    search_q = request.args.get("q", "").strip()
+
+    total_count = c.execute("SELECT COUNT(*) FROM web_tickets").fetchone()[0] or 0
+    open_count = c.execute("SELECT COUNT(*) FROM web_tickets WHERE status IN ('open', 'pending')").fetchone()[0] or 0
+    tech_count = c.execute("SELECT COUNT(*) FROM web_tickets WHERE department='technical'").fetchone()[0] or 0
+    sales_billing_count = c.execute("SELECT COUNT(*) FROM web_tickets WHERE department IN ('sales', 'billing')").fetchone()[0] or 0
+
+    query = """SELECT t.id, t.user_id, t.username, t.subject, t.message, t.admin_reply, t.status,
+                      t.department, t.priority, t.server_id, t.internal_note, t.created_at, t.updated_at,
+                      s.name, s.ip, u.wallet_balance
+               FROM web_tickets t LEFT JOIN servers s ON t.server_id = s.id LEFT JOIN users u ON t.user_id = u.id WHERE 1=1"""
+    params = []
+    if f_status != "all":
+        query += " AND t.status=?"
+        params.append(f_status)
+    if f_dept != "all":
+        query += " AND t.department=?"
+        params.append(f_dept)
+    if f_prio != "all":
+        query += " AND t.priority=?"
+        params.append(f_prio)
+    if search_q:
+        query += " AND (t.username LIKE ? OR t.subject LIKE ? OR CAST(t.id AS TEXT) LIKE ? OR s.ip LIKE ?)"
+        like_q = f"%{search_q}%"
+        params.extend([like_q, like_q, like_q, like_q])
+    query += " ORDER BY CASE WHEN t.status IN ('open', 'pending') THEN 0 WHEN t.status='answered' THEN 1 ELSE 2 END ASC, t.id DESC"
+    c.execute(query, params)
     tickets = [{"id": r[0], "user_id": r[1], "username": r[2], "subject": r[3], "message": r[4], "admin_reply": r[5], "status": r[6], "department": r[7] or "technical", "dept_label": DEPT_LABELS.get(r[7] or "technical", "فنی"), "priority": r[8] or "medium", "prio_label": PRIORITY_LABELS.get(r[8] or "medium", "متوسط"), "server_id": r[9], "internal_note": r[10] or "", "created_at": r[11], "updated_at": r[12] or r[11], "server_name": r[13], "server_ip": r[14], "user_wallet": r[15] or 0} for r in c.fetchall()]
     c.execute("SELECT id, username, COALESCE(wallet_balance, 0) FROM users WHERE role != 'owner' ORDER BY username ASC")
     all_users = [{"id": r[0], "username": r[1], "wallet": r[2]} for r in c.fetchall()]
     conn.close()
-    return render_template("admin_tickets.html", tickets=tickets, all_users=all_users, flash_msg=request.args.get("msg"))
+    return render_template("admin_tickets.html", tickets=tickets, all_users=all_users, total_count=total_count, open_count=open_count, tech_count=tech_count, sales_billing_count=sales_billing_count, f_status=f_status, f_dept=f_dept, f_prio=f_prio, search_q=search_q, flash_msg=request.args.get("msg"))
 
 
 @app.route("/tickets/<int:ticket_id>", methods=["GET", "POST"])
@@ -2327,7 +2356,9 @@ def ticket_detail_page(ticket_id):
         ui = c.fetchone()
         c.execute("SELECT s.id, s.name, s.ip, s.plan_name, s.traffic_usage, s.traffic_limit, s.active, s.is_suspended, COALESCE(s.billing_type, 'monthly') FROM servers s JOIN user_servers us ON s.id = us.server_id WHERE us.user_id=?", (ticket["user_id"],))
         cs = [{"id": r[0], "name": r[1], "ip": r[2], "plan_name": r[3] or "VPS", "usage": r[4] or 0.0, "limit": r[5] or 0.0, "active": bool(r[6]), "is_suspended": bool(r[7]), "billing_type": r[8]} for r in c.fetchall()]
-        customer_crm = {"user_id": ui[0] if ui else ticket["user_id"], "username": ui[1] if ui else ticket["username"], "telegram_chat_id": ui[3] if ui else "", "wallet_balance": ui[5] if ui else 0, "servers": cs, "payments": []}
+        c.execute("SELECT id, title, amount_toman, status, created_at FROM payment_requests WHERE user_id=? ORDER BY id DESC LIMIT 5", (ticket["user_id"],))
+        cp = [{"id": pr[0], "title": pr[1], "amount": pr[2], "status": pr[3], "created_at": pr[4]} for pr in c.fetchall()]
+        customer_crm = {"user_id": ui[0] if ui else ticket["user_id"], "username": ui[1] if ui else ticket["username"], "telegram_chat_id": ui[3] if ui else "", "wallet_balance": ui[5] if ui else 0, "servers": cs, "payments": cp}
     conn.close()
     return render_template("ticket_detail.html", ticket=ticket, messages=messages, is_staff=is_staff, customer_crm=customer_crm)
 

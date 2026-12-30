@@ -1,1 +1,16 @@
-{% extends "base.html" %}{% block title %}افزودن سرور{% endblock %}{% block content %}<div class="card p-4" style="max-width:680px;margin:auto;"><h3 class="mb-3">افزودن دستی سرور</h3><form method="POST" action="{{ url_for('add_server_page') }}" class="row g-3"><div class="col-md-6"><input type="text" name="name" class="form-control" placeholder="نام سرور" required></div><div class="col-md-6"><input type="text" name="ip" class="form-control font-mono" placeholder="IP" required></div><div class="col-md-6"><input type="text" name="username" value="root" class="form-control font-mono" required></div><div class="col-md-6"><input type="password" name="password" class="form-control" placeholder="پسورد" required></div><div class="col-md-6"><input type="number" step="0.1" name="traffic_limit" value="0" class="form-control" placeholder="سقف ترافیک"></div><div class="col-md-6"><input type="text" name="telegram_chat_id" class="form-control font-mono" placeholder="تلگرام"></div><div class="col-12"><button class="btn btn-primary rounded-pill">افزودن</button></div></form></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}افزودن سرور دستی | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="row justify-content-center anim-fade-up"><div class="col-lg-8">
+  <div class="d-flex justify-content-between align-items-center mb-4"><div><h2 class="h4 fw-bold mb-1"><i class="fas fa-server text-primary me-1"></i> افزودن دستی سرور جدید</h2></div><a href="{{ url_for('manage_servers') }}" class="btn btn-sm btn-outline-secondary rounded-pill px-3">بازگشت</a></div>
+  <div class="card"><div class="card-body p-4"><form method="POST" action="{{ url_for('add_server_page') }}" class="row g-3">
+    <div class="col-md-6"><label class="form-label">نام سرور</label><input type="text" name="name" class="form-control" required></div>
+    <div class="col-md-6"><label class="form-label">آدرس IP</label><input type="text" name="ip" class="form-control font-mono" required></div>
+    <div class="col-md-6"><label class="form-label">کاربر SSH</label><input type="text" name="username" value="root" class="form-control font-mono" required></div>
+    <div class="col-md-6"><label class="form-label">رمز SSH</label><input type="password" name="password" class="form-control" required></div>
+    <div class="col-md-6"><label class="form-label">سقف ترافیک (GiB)</label><input type="number" step="0.1" name="traffic_limit" value="0" class="form-control"></div>
+    <div class="col-md-6"><label class="form-label">چت‌آیدی تلگرام</label><input type="text" name="telegram_chat_id" class="form-control font-mono"></div>
+    <div class="col-12 mt-3"><button type="submit" class="btn btn-primary rounded-pill px-4">افزودن سرور</button></div>
+  </form></div></div>
+</div></div>
+{% endblock %}

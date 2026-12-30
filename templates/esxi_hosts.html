@@ -1,7 +1,242 @@
 {% extends "base.html" %}
-{% block title %}هاست‌های ESXi{% endblock %}
+{% block title %}مدیریت هاست‌های ESXi | آیرون کور کلود{% endblock %}
 {% block content %}
-<h2 class="h4 mb-3">هاست‌های ESXi</h2>
-<div class="card p-3 mb-4"><form method="POST" action="{{ url_for('esxi_hosts_page') }}" class="row g-2"><input type="hidden" name="action" value="add"><div class="col-md-2"><input type="text" name="name" class="form-control form-control-sm" placeholder="نام" required></div><div class="col-md-2"><input type="text" name="ip" class="form-control form-control-sm font-mono" placeholder="IP" required></div><div class="col-md-1"><input type="number" name="port" value="22" class="form-control form-control-sm"></div><div class="col-md-2"><input type="text" name="username" value="root" class="form-control form-control-sm"></div><div class="col-md-2"><input type="password" name="password" class="form-control form-control-sm" placeholder="پسورد" required></div><div class="col-md-2"><input type="text" name="template_vmdk" class="form-control form-control-sm font-mono" placeholder="VMDK" required></div><div class="col-md-1"><button class="btn btn-success btn-sm w-100">ثبت</button></div></form></div>
-<div class="card overflow-hidden"><table class="table mb-0"><thead><tr><th>ID</th><th>نام</th><th>IP</th><th>دیتاستور</th><th>عملیات</th></tr></thead><tbody>{% for h in esxi_hosts %}<tr><td>{{ h.id }}</td><td>{{ h.name }}</td><td class="font-mono">{{ h.ip }}:{{ h.port }}</td><td>{{ h.default_datastore }}</td><td class="d-flex gap-1"><form method="POST" action="{{ url_for('delete_esxi_host', host_id=h.id) }}"><button class="btn btn-sm btn-outline-danger">حذف</button></form></td></tr>{% endfor %}</tbody></table></div>
+<div class="manage-section anim-fade-up">
+  <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
+    <div>
+      <h2 class="h4 mb-1 fw-extrabold d-flex align-items-center gap-2">
+        <i class="fas fa-microchip text-primary"></i>
+        مدیریت هاست‌های ESXi
+      </h2>
+      <p class="text-muted mb-0 small">ثبت سرورهای ESXi، تست اتصال SSH، ریست کلید میزبان (Host Key) و مدیریت تمپلیت‌های VMDK</p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+      <a href="{{ url_for('create_vm_page') }}" class="btn btn-sm btn-primary rounded-pill px-3"><i class="fas fa-plus-circle me-1"></i> ساخت سرور مجازی (VM)</a>
+      <a href="{{ url_for('admin_capacity_page') }}" class="btn btn-sm btn-outline-warning rounded-pill px-3"><i class="fas fa-gauge-high me-1"></i> ظرفیت و موجودی فروش</a>
+      <a href="{{ url_for('admin_dashboard') }}" class="btn btn-sm btn-outline-secondary rounded-pill px-3"><i class="fas fa-arrow-right me-1"></i> پنل مدیریت</a>
+    </div>
+  </div>
+
+  <!-- Add New ESXi Host Card -->
+  <div class="card mb-4">
+    <div class="card-body p-4">
+      <h5 class="fw-bold mb-3 d-flex align-items-center gap-2" style="font-size: 1.05rem;">
+        <i class="fas fa-plus-circle text-success"></i>
+        افزودن هاست ESXi جدید
+      </h5>
+      <form method="POST" action="{{ url_for('esxi_hosts_page') }}" class="row g-3">
+        <input type="hidden" name="action" value="add">
+        <div class="col-md-3">
+          <label class="form-label small text-muted">نام نمایشی هاست</label>
+          <input type="text" name="name" class="form-control form-control-sm" placeholder="مثلاً ESXi-Node-01" required>
+        </div>
+        <div class="col-md-3">
+          <label class="form-label small text-muted">آدرس IP هاست</label>
+          <input type="text" name="ip" class="form-control form-control-sm font-mono" placeholder="185.42.212.10" required>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label small text-muted">پورت SSH</label>
+          <input type="number" name="port" class="form-control form-control-sm font-mono" value="22" required>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label small text-muted">نام کاربری SSH</label>
+          <input type="text" name="username" class="form-control form-control-sm font-mono" value="root" required>
+        </div>
+        <div class="col-md-2">
+          <label class="form-label small text-muted">رمز عبور SSH</label>
+          <input type="password" name="password" class="form-control form-control-sm font-mono" placeholder="••••••••" required>
+        </div>
+        <div class="col-md-3">
+          <label class="form-label small text-muted">دیتاستور پیش‌فرض</label>
+          <input type="text" name="default_datastore" class="form-control form-control-sm font-mono" value="datastore1" required>
+        </div>
+        <div class="col-md-3">
+          <label class="form-label small text-muted">پورت‌گروپ شبکه (vSwitch)</label>
+          <input type="text" name="default_network" class="form-control form-control-sm" value="VM Network" required>
+        </div>
+        <div class="col-md-4">
+          <label class="form-label small text-muted">مسیر تمپلیت مرجع (Golden Image VMDK)</label>
+          <input type="text" name="template_vmdk" class="form-control form-control-sm font-mono" placeholder="/vmfs/volumes/datastore1/templates/ubuntu22/ubuntu22.vmdk" required>
+        </div>
+        <div class="col-md-2 d-flex align-items-end">
+          <button type="submit" class="btn btn-success btn-sm w-100 rounded-pill py-2">
+            <i class="fas fa-save me-1"></i> ذخیره هاست
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Hosts List Table -->
+  <div class="card overflow-hidden">
+    <div class="table-responsive">
+      <table class="table align-middle mb-0">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>نام هاست</th>
+            <th>آدرس IP و پورت</th>
+            <th>دیتاستور پیش‌فرض</th>
+            <th>شبکه (PortGroup)</th>
+            <th>تمپلیت VMDK</th>
+            <th>وضعیت اتصال</th>
+            <th class="text-end">عملیات</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for host in esxi_hosts %}
+          <tr>
+            <td class="small text-muted font-mono">{{ host.id }}</td>
+            <td><strong>{{ host.name }}</strong></td>
+            <td class="font-mono small text-info">{{ host.ip }}:{{ host.port }}</td>
+            <td class="small font-mono">{{ host.default_datastore }}</td>
+            <td class="small">{{ host.default_network }}</td>
+            <td class="font-mono small text-muted" style="max-width: 240px; word-break: break-all;">{{ host.template_vmdk or "-" }}</td>
+            <td>
+              <span id="host_status_{{ host.id }}" class="badge bg-secondary-subtle">تست نشده</span>
+            </td>
+            <td class="text-end">
+              <div class="d-flex flex-wrap gap-1 justify-content-end">
+                <button type="button" class="btn btn-sm btn-outline-info rounded-pill" onclick="testConnection({{ host.id }})">
+                  <i class="fas fa-plug me-1"></i> تست اتصال
+                </button>
+                <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" onclick="resetHostKey({{ host.id }})" title="پاک کردن کلید قدیمی و ثبت مجدد Host Key">
+                  <i class="fas fa-key me-1"></i> ریست کلید SSH
+                </button>
+                <button type="button" class="btn btn-sm btn-outline-warning rounded-pill"
+                        onclick="openEditHostModal(this)"
+                        data-id="{{ host.id }}"
+                        data-name="{{ host.name }}"
+                        data-ip="{{ host.ip }}"
+                        data-port="{{ host.port }}"
+                        data-username="{{ host.username }}"
+                        data-datastore="{{ host.default_datastore }}"
+                        data-network="{{ host.default_network }}"
+                        data-template="{{ host.template_vmdk or '' }}">
+                  <i class="fas fa-pen me-1"></i> ویرایش
+                </button>
+                <form method="POST" action="{{ url_for('delete_esxi_host', host_id=host.id) }}" class="m-0 d-inline" onsubmit="return confirm('هاست {{ host.name }} حذف شود؟')">
+                  <button type="submit" class="btn btn-sm btn-outline-danger rounded-pill">
+                    <i class="fas fa-trash me-1"></i> حذف
+                  </button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="8" class="text-center text-muted py-5">هنوز هیچ هاست ESXi ثبت نشده است.</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Edit ESXi Host Modal -->
+<div class="modal fade" id="editEsxiHostModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered">
+    <div class="modal-content" style="background: var(--bg-card-solid); border: 1px solid var(--border-color); color: var(--text-main);">
+      <div class="modal-header border-bottom" style="border-color: var(--border-subtle) !important;">
+        <h5 class="modal-title fw-bold"><i class="fas fa-pen text-warning me-2"></i> ویرایش هاست ESXi</h5>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button>
+      </div>
+      <form method="POST" action="{{ url_for('esxi_hosts_page') }}">
+        <input type="hidden" name="action" value="edit">
+        <input type="hidden" name="host_id" id="edit_host_id">
+        <div class="modal-body">
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label class="form-label small text-muted">نام هاست</label>
+              <input type="text" name="name" id="edit_host_name" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small text-muted">آدرس IP</label>
+              <input type="text" name="ip" id="edit_host_ip" class="form-control form-control-sm font-mono" required>
+            </div>
+            <div class="col-md-2">
+              <label class="form-label small text-muted">پورت SSH</label>
+              <input type="number" name="port" id="edit_host_port" class="form-control form-control-sm font-mono" required>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small text-muted">نام کاربری SSH</label>
+              <input type="text" name="username" id="edit_host_username" class="form-control form-control-sm font-mono" required>
+            </div>
+            <div class="col-md-8">
+              <label class="form-label small text-muted">رمز عبور جدید SSH (در صورت عدم تغییر خالی بگذارید)</label>
+              <input type="password" name="password" id="edit_host_password" class="form-control form-control-sm font-mono" placeholder="خالی = حفظ رمز فعلی">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small text-muted">دیتاستور پیش‌فرض</label>
+              <input type="text" name="default_datastore" id="edit_host_datastore" class="form-control form-control-sm font-mono" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small text-muted">پورت‌گروپ شبکه</label>
+              <input type="text" name="default_network" id="edit_host_network" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-12">
+              <label class="form-label small text-muted">مسیر تمپلیت VMDK</label>
+              <input type="text" name="template_vmdk" id="edit_host_template" class="form-control form-control-sm font-mono">
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer border-top" style="border-color: var(--border-subtle) !important;">
+          <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button>
+          <button type="submit" class="btn btn-sm btn-primary rounded-pill px-4"><i class="fas fa-save me-1"></i> ذخیره تغییرات</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<script>
+function openEditHostModal(b) {
+  document.getElementById('edit_host_id').value = b.dataset.id || '';
+  document.getElementById('edit_host_name').value = b.dataset.name || '';
+  document.getElementById('edit_host_ip').value = b.dataset.ip || '';
+  document.getElementById('edit_host_port').value = b.dataset.port || '22';
+  document.getElementById('edit_host_username').value = b.dataset.username || 'root';
+  document.getElementById('edit_host_password').value = '';
+  document.getElementById('edit_host_datastore').value = b.dataset.datastore || 'datastore1';
+  document.getElementById('edit_host_network').value = b.dataset.network || 'VM Network';
+  document.getElementById('edit_host_template').value = b.dataset.template || '';
+  const m = document.getElementById('editEsxiHostModal');
+  if (m && m.parentNode !== document.body) document.body.appendChild(m);
+  if (window.bootstrap && bootstrap.Modal) bootstrap.Modal.getOrCreateInstance(m).show();
+}
+
+function testConnection(id) {
+  const b = document.getElementById('host_status_' + id);
+  b.className = 'badge bg-warning-subtle';
+  b.textContent = 'در حال تست اتصال...';
+  fetch('/esxi_hosts/test/' + id)
+    .then(r => r.json())
+    .then(d => {
+      b.className = d.success ? 'badge bg-success-subtle' : 'badge bg-danger-subtle';
+      b.textContent = d.success ? ('متصل (' + d.message + ')') : ('خطا: ' + d.message);
+    })
+    .catch(() => {
+      b.className = 'badge bg-danger-subtle';
+      b.textContent = 'خطا در ارتباط با پنل';
+    });
+}
+
+function resetHostKey(id) {
+  if (!confirm('کلید SSH قدیمی این هاست پاک و کلید جدید ثبت شود؟')) return;
+  const b = document.getElementById('host_status_' + id);
+  b.className = 'badge bg-warning-subtle';
+  b.textContent = 'در حال ریست کلید...';
+  fetch('/esxi_hosts/reset_host_key/' + id, { method: 'POST' })
+    .then(r => r.json())
+    .then(d => {
+      b.className = d.success ? 'badge bg-success-subtle' : 'badge bg-danger-subtle';
+      b.textContent = d.message || (d.success ? 'انجام شد' : 'ناموفق');
+    })
+    .catch(() => {
+      b.className = 'badge bg-danger-subtle';
+      b.textContent = 'خطا در ارتباط';
+    });
+}
+</script>
 {% endblock %}

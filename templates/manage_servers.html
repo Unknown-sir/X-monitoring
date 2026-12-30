@@ -1,31 +1,94 @@
 {% extends "base.html" %}
-{% block title %}مدیریت سرورها{% endblock %}
+{% block title %}مدیریت سرورها | آیرون کور کلود{% endblock %}
 {% block content %}
-<div class="d-flex justify-content-between flex-wrap gap-2 mb-4">
-  <h2 class="h4 fw-bold m-0">مدیریت سرورها</h2>
-  <div class="d-flex gap-2"><a href="{{ url_for('create_vm_page') }}" class="btn btn-sm btn-primary rounded-pill">ساخت VM</a><a href="{{ url_for('add_server_page') }}" class="btn btn-sm btn-outline-secondary rounded-pill">افزودن دستی</a><form method="POST" action="{{ url_for('admin_resync_esxi_traffic') }}" class="m-0"><button class="btn btn-sm btn-outline-warning rounded-pill">همگام‌سازی ESXi</button></form></div>
+<div class="manage-section anim-fade-up">
+  <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
+    <div>
+      <h2 class="h4 fw-bold mb-1 d-flex align-items-center gap-2"><i class="fas fa-server text-primary"></i> مدیریت سرورها</h2>
+      <p class="text-muted mb-0 small">کنترل وضعیت پورت ESXi، اسنپ‌شات، ریبیلد، تغییر آی‌پی و تنظیمات ترافیک</p>
+    </div>
+    <div class="d-flex flex-wrap gap-2 align-items-center">
+      <input type="text" id="serverSearchInput" class="form-control form-control-sm" style="width: 220px;" placeholder="🔍 جستجوی نام یا IP..." oninput="filterServersTable()">
+      <a href="{{ url_for('create_vm_page') }}" class="btn btn-sm btn-primary rounded-pill px-3"><i class="fas fa-plus-circle me-1"></i> ساخت سرور در ESXi</a>
+      <a href="{{ url_for('ip_pool_page') }}" class="btn btn-sm btn-outline-success rounded-pill px-3"><i class="fas fa-sitemap me-1"></i> بانک آی‌پی</a>
+      <a href="{{ url_for('add_server_page') }}" class="btn btn-sm btn-outline-secondary rounded-pill px-3"><i class="fas fa-plus me-1"></i> افزودن دستی</a>
+      <form method="POST" action="{{ url_for('admin_resync_esxi_traffic') }}" class="m-0" onsubmit="return confirm('ترافیک ذخیره‌شده همه سرورها صفر و از ESXi همگام‌سازی شود؟');"><button type="submit" class="btn btn-sm btn-outline-warning rounded-pill px-3"><i class="fas fa-rotate me-1"></i> همگام‌سازی از ESXi</button></form>
+    </div>
+  </div>
+  {% if request.args.get('resync_ok') is not none %}<div class="alert alert-success py-2 small mb-3">همگام‌سازی جدید برای <strong>{{ request.args.get('resync_ok') }}</strong> سرور فعال انجام شد.</div>{% endif %}
+  <div class="card mb-4 overflow-hidden"><div class="card-body p-0"><div class="table-responsive">
+    <table class="table align-middle mb-0" id="serversTable">
+      <thead><tr><th>#</th><th>نام سرور</th><th>IP و Gateway</th><th>مصرف / حد مجاز</th><th>وضعیت ماشین</th><th>پورت شبکه (ESXi)</th><th class="text-end">عملیات</th></tr></thead>
+      <tbody>
+        {% for server in servers %}
+        {% set s_btype = (server[17] if server|length > 17 else 'monthly') or 'monthly' %}
+        {% set s_reason = (server[18] if server|length > 18 else '') or '' %}
+        <tr class="server-row">
+          <td class="small text-muted font-mono">{{ server[0] }}</td>
+          <td>
+            <div class="fw-bold srv-name d-flex align-items-center gap-1 flex-wrap">
+              <span>{{ server[1] }}</span>
+              {% if s_btype == 'hourly' %}<span class="badge bg-info-subtle text-info" style="font-size: 0.68rem;">ساعتی (نامحدود)</span>
+              {% elif s_btype == 'test_1h' %}<span class="badge bg-warning-subtle text-warning" style="font-size: 0.68rem;">تست ۱ ساعته</span>{% endif %}
+            </div>
+            {% if server[11] %}<small class="text-muted font-mono">VMID: {{ server[11] }}</small>{% endif %}
+          </td>
+          <td><div class="font-mono small srv-ip">{{ server[2] }}</div>{% if server[13] %}<div class="text-muted font-mono" style="font-size:0.72rem;">GW: {{ server[13] }}</div>{% endif %}</td>
+          <td>
+            <div class="font-mono small fw-semibold">{{ '%.2f'|format(server[8] or 0) }} / {{ '∞' if (s_btype == 'hourly' or not server[5]) else server[5] }} GiB</div>
+            <form method="POST" action="{{ url_for('update_server_traffic_usage', server_id=server[0]) }}" class="d-flex gap-1 mt-1 align-items-center"><input type="number" step="0.01" min="0" name="traffic_usage" value="{{ '%.2f'|format(server[8] or 0) }}" class="form-control form-control-sm py-0 px-2 font-mono" style="max-width:78px;font-size:0.74rem;"><button type="submit" class="btn btn-sm btn-outline-warning py-0 px-2" style="font-size:0.71rem;">ثبت مصرف</button></form>
+            {% if session.get('role') == 'owner' and s_btype != 'hourly' %}
+            <form method="POST" action="{{ url_for('update_server_limit', server_id=server[0]) }}" class="d-flex gap-1 mt-1 align-items-center"><input type="number" step="0.1" min="0" name="traffic_limit" value="{{ server[5] or '' }}" class="form-control form-control-sm py-0 px-2 font-mono" style="max-width:78px;font-size:0.74rem;"><button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.71rem;">ثبت سقف</button></form>
+            {% endif %}
+          </td>
+          <td>{% if server[7] %}<span class="status-pill online"><span class="pulse-dot"></span>فعال</span>{% else %}<span class="badge bg-secondary-subtle text-secondary rounded-pill">خاموش</span>{% endif %}</td>
+          <td>{% if server[12] %}<span class="status-pill suspended"><i class="fas fa-ban"></i>مسدود{% if s_reason %} ({{ s_reason }}){% endif %}</span>{% else %}<span class="badge bg-success-subtle text-success rounded-pill"><i class="fas fa-link me-1"></i>متصل</span>{% endif %}</td>
+          <td class="text-end"><div class="d-flex flex-wrap gap-1 justify-content-end">
+            <a href="{{ url_for('live_port', server_id=server[0]) }}" class="btn btn-sm btn-outline-primary rounded-pill"><i class="fas fa-chart-line"></i> مانیتور</a>
+            <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill" data-bs-toggle="modal" data-bs-target="#editServerModal" onclick="openEditModal({{ server[0] }}, '{{ server[1]|e }}', '{{ server[2]|e }}', '{{ server[3]|e }}', '{{ 0 if s_btype == 'hourly' else (server[5] or 0) }}', '{{ (server[6] or '')|e }}', '{{ '%.2f'|format(server[8] or 0) }}')"><i class="fas fa-pen"></i> ویرایش</button>
+            <a href="{{ url_for('change_ip_page', server_id=server[0]) }}" class="btn btn-sm btn-outline-info rounded-pill"><i class="fas fa-network-wired"></i> آی‌پی</a>
+            {% if server[10] and server[11] %}
+            <a href="{{ url_for('snapshots_page', server_id=server[0]) }}" class="btn btn-sm btn-outline-primary rounded-pill"><i class="fas fa-camera"></i> اسنپ‌شات</a>
+            <form method="POST" action="{{ url_for('toggle_network_action', server_id=server[0]) }}" class="m-0 d-inline"><button type="submit" class="btn btn-sm {% if server[12] %}btn-outline-success{% else %}btn-outline-warning{% endif %} rounded-pill">{% if server[12] %}وصل پورت{% else %}قطع پورت{% endif %}</button></form>
+            <form method="POST" action="{{ url_for('rebuild_vm_action', server_id=server[0]) }}" class="m-0 d-inline" onsubmit="return confirm('آیا از ریبیلد کامل ماشین مجازی در ESXi مطمئنید؟')"><button type="submit" class="btn btn-sm btn-outline-danger rounded-pill">ریبیلد</button></form>
+            {% endif %}
+            <form method="POST" action="{{ url_for('reset_traffic', server_id=server[0]) }}" class="m-0 d-inline" onsubmit="return confirm('ترافیک سرور ریست شود؟')"><button type="submit" class="btn btn-sm btn-outline-info rounded-pill">ریست ترافیک</button></form>
+            <form method="POST" action="{{ url_for('toggle_server', server_id=server[0]) }}" class="m-0 d-inline"><button type="submit" class="btn btn-sm btn-outline-secondary rounded-pill">{% if server[7] %}خاموش{% else %}روشن{% endif %}</button></form>
+            <form method="POST" action="{{ url_for('admin_terminate_server', server_id=server[0]) }}" class="m-0 d-inline" onsubmit="return confirm('سرور از ESXi حذف کامل و IP آزاد شود؟')"><button type="submit" class="btn btn-sm btn-danger rounded-pill">حذف کامل از ESXi</button></form>
+            <form method="POST" action="{{ url_for('delete_server', server_id=server[0]) }}" class="m-0 d-inline" onsubmit="return confirm('آیا از حذف این سرور از پنل مطمئنید؟')"><button type="submit" class="btn btn-sm btn-outline-danger rounded-pill">حذف</button></form>
+          </div></td>
+        </tr>
+        {% else %}<tr><td colspan="7" class="text-center text-muted py-5">هنوز سروری ثبت نشده است.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div></div></div>
 </div>
-<div class="card overflow-hidden"><div class="table-responsive"><table class="table align-middle mb-0">
-  <thead><tr><th>#</th><th>نام</th><th>IP</th><th>مصرف / سقف</th><th>وضعیت</th><th>پورت شبکه</th><th class="text-end">عملیات</th></tr></thead>
-  <tbody>
-    {% for s in servers %}
-    {% set bt = (s[17] if s|length > 17 else 'monthly') or 'monthly' %}{% set rsn = (s[18] if s|length > 18 else '') or '' %}
-    <tr>
-      <td>{{ s[0] }}</td><td><strong>{{ s[1] }}</strong> {% if bt == 'hourly' %}<span class="badge bg-info-subtle">ساعتی</span>{% endif %}</td><td class="font-mono">{{ s[2] }}</td>
-      <td class="font-mono">{{ '%.2f'|format(s[8] or 0) }} / {{ '∞' if (bt == 'hourly' or not s[5]) else s[5] }} GiB</td>
-      <td>{{ 'فعال' if s[7] else 'خاموش' }}</td>
-      <td>{% if s[12] %}<span class="status-pill suspended">مسدود{% if rsn %} ({{ rsn }}){% endif %}</span>{% else %}<span class="status-pill online">متصل</span>{% endif %}</td>
-      <td class="text-end"><div class="d-flex flex-wrap gap-1 justify-content-end">
-        <a href="{{ url_for('live_port', server_id=s[0]) }}" class="btn btn-sm btn-outline-primary rounded-pill">مانیتور</a>
-        <a href="{{ url_for('change_ip_page', server_id=s[0]) }}" class="btn btn-sm btn-outline-info rounded-pill">آی‌پی</a>
-        {% if s[10] and s[11] %}<form method="POST" action="{{ url_for('toggle_network_action', server_id=s[0]) }}" class="m-0"><button class="btn btn-sm btn-outline-warning rounded-pill">{{ 'وصل پورت' if s[12] else 'قطع پورت' }}</button></form><form method="POST" action="{{ url_for('rebuild_vm_action', server_id=s[0]) }}" class="m-0"><button class="btn btn-sm btn-outline-danger rounded-pill">ریبیلد</button></form>{% endif %}
-        <form method="POST" action="{{ url_for('reset_traffic', server_id=s[0]) }}" class="m-0"><button class="btn btn-sm btn-outline-info rounded-pill">ریست</button></form>
-        <form method="POST" action="{{ url_for('toggle_server', server_id=s[0]) }}" class="m-0"><button class="btn btn-sm btn-outline-secondary rounded-pill">{{ 'خاموش' if s[7] else 'روشن' }}</button></form>
-        <form method="POST" action="{{ url_for('admin_terminate_server', server_id=s[0]) }}" class="m-0"><button class="btn btn-sm btn-danger rounded-pill">حذف ESXi</button></form>
-        <form method="POST" action="{{ url_for('delete_server', server_id=s[0]) }}" class="m-0"><button class="btn btn-sm btn-outline-danger rounded-pill">حذف</button></form>
-      </div></td>
-    </tr>
-    {% else %}<tr><td colspan="7" class="text-center text-muted py-4">سروری ثبت نشده است.</td></tr>{% endfor %}
-  </tbody>
-</table></div></div>
+
+<div class="modal fade" id="editServerModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered"><div class="modal-content" style="background-color: var(--bg-card-solid); border: 1px solid var(--border-color); color: var(--text-main);">
+    <div class="modal-header border-bottom"><h5 class="modal-title fw-bold">ویرایش اطلاعات سرور</h5><button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">✕</button></div>
+    <form method="POST" action="{{ url_for('manage_servers') }}">
+      <div class="modal-body d-flex flex-column gap-3">
+        <input type="hidden" name="edit_server_id" id="modal_srv_id">
+        <div><label class="form-label">نام سرور</label><input type="text" name="name" id="modal_srv_name" class="form-control" required></div>
+        <div class="row g-2"><div class="col-md-6"><label class="form-label">آدرس IP</label><input type="text" name="ip" id="modal_srv_ip" class="form-control font-mono" required></div><div class="col-md-6"><label class="form-label">کاربر SSH</label><input type="text" name="username" id="modal_srv_user" class="form-control font-mono" required></div></div>
+        <div class="row g-2"><div class="col-md-6"><label class="form-label">رمز عبور جدید SSH</label><input type="password" name="password" class="form-control" placeholder="بدون تغییر"></div><div class="col-md-6"><label class="form-label">سقف ترافیک (GiB — ۰ نامحدود)</label><input type="number" step="0.1" name="traffic_limit" id="modal_srv_limit" class="form-control"></div></div>
+        <div class="row g-2"><div class="col-md-6"><label class="form-label">مصرف فعلی (GiB)</label><input type="number" step="0.01" min="0" name="traffic_usage" id="modal_srv_usage" class="form-control font-mono"></div><div class="col-md-6"><label class="form-label">چت آیدی تلگرام</label><input type="text" name="telegram_chat_id" id="modal_srv_chat" class="form-control font-mono"></div></div>
+      </div>
+      <div class="modal-footer border-top"><button type="button" class="btn btn-outline-secondary rounded-pill" data-bs-dismiss="modal">انصراف</button><button type="submit" class="btn btn-primary rounded-pill px-4">ذخیره تغییرات</button></div>
+    </form>
+  </div></div>
+</div>
+<script>
+function openEditModal(id, name, ip, user, limit, chat, usage) {
+  document.getElementById('modal_srv_id').value = id; document.getElementById('modal_srv_name').value = name;
+  document.getElementById('modal_srv_ip').value = ip; document.getElementById('modal_srv_user').value = user;
+  document.getElementById('modal_srv_limit').value = limit; document.getElementById('modal_srv_chat').value = chat;
+  document.getElementById('modal_srv_usage').value = usage !== undefined ? usage : '0';
+}
+function filterServersTable() {
+  const q = (document.getElementById('serverSearchInput').value || '').toLowerCase();
+  document.querySelectorAll('#serversTable .server-row').forEach(r => { r.style.display = r.innerText.toLowerCase().includes(q) ? '' : 'none'; });
+}
+</script>
 {% endblock %}

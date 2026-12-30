@@ -1,1 +1,29 @@
-{% extends "base.html" %}{% block title %}تغییر آی‌پی{% endblock %}{% block content %}<form method="POST" action="{{ url_for('change_ip_page', server_id=server.id) }}" class="card p-4"><h3 class="mb-3">تغییر آی‌پی {{ server.name }}</h3><div class="row g-3"><div class="col-md-6"><input type="text" name="primary_ip" value="{{ server.ip }}" class="form-control font-mono" required></div><div class="col-md-6"><input type="text" name="netmask" value="{{ server.netmask or '25' }}" class="form-control font-mono" required></div><div class="col-md-12"><input type="text" name="gateway" value="{{ server.gateway or '' }}" class="form-control font-mono" required></div><div class="col-12"><label><input type="checkbox" name="apply_remote" value="1" checked> اعمال روی سرور با Netplan</label></div><div class="col-12"><button class="btn btn-primary rounded-pill">ذخیره و اعمال</button></div></div></form>{% endblock %}
+{% extends "base.html" %}
+{% block title %}تغییر آی‌پی سرور {{ server.name }} | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="manage-section anim-fade-up">
+  <div class="d-flex justify-content-between align-items-center mb-4">
+    <div><h2 class="h4 mb-1 fw-bold"><i class="fas fa-network-wired text-primary me-1"></i> مدیریت و تغییر آی‌پی سرور: {{ server.name }}</h2><p class="text-muted small mb-0">انتخاب از بانک آی‌پی یا ورود دستی همراه با اعمال Netplan</p></div>
+    <a href="{{ url_for('manage_servers') }}" class="btn btn-sm btn-outline-secondary rounded-pill">بازگشت</a>
+  </div>
+  <div class="row g-4">
+    <div class="col-lg-7"><form method="POST" action="{{ url_for('change_ip_page', server_id=server.id) }}" class="card p-4"><div class="row g-3">
+      {% if free_ips %}<div class="col-12"><label class="form-label small text-info">جایگزینی از بانک آی‌پی</label><select name="ip_pool_id" id="ip_pool_select" class="form-select form-select-sm" onchange="onChangePoolSelect()"><option value="manual">حفظ / ویرایش دستی</option>{% for fip in free_ips %}<option value="{{ fip.id }}" data-ip="{{ fip.ip_address }}" data-netmask="{{ fip.netmask }}" data-gw="{{ fip.gateway }}" data-ipv6="{{ fip.ipv6 }}" data-ipv6gw="{{ fip.ipv6_gateway }}">{{ fip.ip_address }}/{{ fip.netmask }} (GW: {{ fip.gateway }})</option>{% endfor %}</select></div>{% else %}<input type="hidden" name="ip_pool_id" value="manual">{% endif %}
+      <div class="col-md-6"><label class="form-label small text-muted">Primary IPv4</label><input type="text" name="primary_ip" id="input_primary_ip" class="form-control font-mono" value="{{ server.ip }}" required oninput="renderPreview()"></div>
+      <div class="col-md-6"><label class="form-label small text-muted">CIDR Prefix</label><input type="text" name="netmask" id="input_netmask" class="form-control font-mono" value="{{ server.netmask or '24' }}" required oninput="renderPreview()"></div>
+      <div class="col-md-12"><label class="form-label small text-muted">IPv4 Gateway</label><input type="text" name="gateway" id="input_gateway" class="form-control font-mono" value="{{ server.gateway or '' }}" required oninput="renderPreview()"></div>
+      <div class="col-md-6"><label class="form-label small text-muted">IPv6</label><input type="text" name="ipv6" id="input_ipv6" class="form-control font-mono" value="{{ server.ipv6 or '' }}" oninput="renderPreview()"></div>
+      <div class="col-md-6"><label class="form-label small text-muted">IPv6 Gateway</label><input type="text" name="ipv6_gateway" id="input_ipv6_gw" class="form-control font-mono" value="{{ server.ipv6_gateway or '' }}" oninput="renderPreview()"></div>
+      <div class="col-md-12"><label class="form-label small text-muted">Extra IPs</label><textarea name="extra_ips" id="input_extra_ips" class="form-control font-mono" rows="2" oninput="renderPreview()">{{ server.extra_ips or '' }}</textarea></div>
+      <div class="col-md-12"><label class="form-check form-switch"><input class="form-check-input" type="checkbox" name="apply_remote" value="1" checked><span class="form-check-label small">اعمال آنی با <code>netplan apply</code></span></label></div>
+      <div class="col-12 text-end"><button type="submit" class="btn btn-primary rounded-pill px-4">ذخیره و اعمال</button></div>
+    </div></form></div>
+    <div class="col-lg-5"><div class="card p-3 h-100"><h6 class="mb-2"><i class="fas fa-file-code text-info me-1"></i> پیش‌نمایش Netplan</h6><pre id="netplan_preview" class="p-3 bg-dark text-success rounded-3 small text-start font-mono" style="min-height:280px;white-space:pre-wrap;"></pre></div></div>
+  </div>
+</div>
+<script>
+function onChangePoolSelect(){ const s=document.getElementById('ip_pool_select'); if(!s||s.value==='manual')return; const o=s.selectedOptions[0]; document.getElementById('input_primary_ip').value=o.dataset.ip||''; document.getElementById('input_netmask').value=o.dataset.netmask||'24'; document.getElementById('input_gateway').value=o.dataset.gw||''; document.getElementById('input_ipv6').value=o.dataset.ipv6||''; document.getElementById('input_ipv6_gw').value=o.dataset.ipv6gw||''; renderPreview(); }
+function renderPreview(){ const ip=document.getElementById('input_primary_ip').value.trim(), nm=document.getElementById('input_netmask').value.trim().replace('/','')||'24', gw=document.getElementById('input_gateway').value.trim(), v6=document.getElementById('input_ipv6').value.trim(), ex=document.getElementById('input_extra_ips').value.split(/[,\n]/).map(x=>x.trim()).filter(Boolean); let a=[]; if(ip)a.push('        - '+ip+(ip.includes('/')?'':'/'+nm)); ex.forEach(e=>a.push('        - '+e+(e.includes('/')?'':'/'+nm))); if(v6)a.push('        - '+v6); document.getElementById('netplan_preview').textContent=`network:\n  version: 2\n  ethernets:\n    ens160:\n      addresses:\n${a.join('\n')}\n      routes:\n        - to: default\n          via: ${gw}`; }
+renderPreview();
+</script>
+{% endblock %}

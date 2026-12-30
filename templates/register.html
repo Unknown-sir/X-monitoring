@@ -1,1 +1,67 @@
-{% extends "base.html" %}{% block title %}ثبت‌نام{% endblock %}{% block auth_content %}<div class="cc-auth-shell"><div class="card p-4" style="max-width:440px;width:100%;"><h3>ثبت‌نام</h3>{% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}<form method="POST" action="{{ url_for('register') }}" class="d-flex flex-column gap-2"><input type="text" name="full_name" class="form-control" placeholder="نام و نام خانوادگی" required><input type="text" name="username" class="form-control font-mono" placeholder="نام کاربری" required><input type="password" name="password" class="form-control font-mono" placeholder="رمز عبور" required><input type="text" name="website_hp" style="position:absolute;left:-9999px;"><img src="{{ url_for('captcha_svg', scope='register') }}" style="height:44px;"><input type="text" name="captcha_code" class="form-control font-mono" placeholder="کد امنیتی" required><button class="btn btn-primary rounded-pill">ثبت‌نام</button></form></div></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}ثبت‌نام در آیرون کور کلود | IronCore Cloud{% endblock %}
+{% block auth_content %}
+<div class="cc-auth-shell">
+  <div class="cc-cyber-grid-bg"></div>
+  <div class="cc-auth-split {% if error_msg %}has-error{% endif %}">
+    <div class="cc-auth-form-pane">
+      <div class="d-flex align-items-center justify-content-between mb-3">
+        <a href="{{ url_for('landing') }}" class="d-flex align-items-center gap-2">
+          <span class="xm-logo-badge"><i class="fas fa-user-plus"></i></span>
+          <div><div class="fw-extrabold" style="font-size: 1.15rem; color: var(--text-main);">ساخت حساب آیرون کور کلود</div><span class="small text-muted font-mono" style="font-size: 0.72rem;">IronCore Cloud Registration</span></div>
+        </a>
+        <a href="{{ url_for('landing') }}" class="btn btn-sm btn-outline-secondary rounded-pill"><i class="fas fa-home"></i> صفحه اصلی</a>
+      </div>
+      {% if error_msg %}<div class="cc-auth-error-box mb-3"><i class="fas fa-circle-exclamation" style="font-size: 1.2rem; color: #F43F5E;"></i><div>{{ error_msg }}</div></div>{% endif %}
+      <form method="POST" action="{{ url_for('register') }}" class="d-flex flex-column gap-3">
+        <div><label class="form-label">نام و نام خانوادگی</label><input type="text" name="full_name" class="form-control" placeholder="مثلاً علی محمدی" required autofocus></div>
+        <div>
+          <label class="form-label">جنسیت</label>
+          <div class="cc-gender-grid">
+            <label class="cc-gender-card active" onclick="pickGender(this)"><input type="radio" name="gender" value="male" checked><i class="fas fa-mars text-info"></i><span>آقا</span></label>
+            <label class="cc-gender-card" onclick="pickGender(this)"><input type="radio" name="gender" value="female"><i class="fas fa-venus text-primary"></i><span>خانم</span></label>
+          </div>
+        </div>
+        <div class="row g-2">
+          <div class="col-12 col-md-6"><label class="form-label">نام کاربری (انگلیسی)</label><input type="text" name="username" class="form-control font-mono" placeholder="ali_dev" required></div>
+          <div class="col-12 col-md-6"><label class="form-label">چت‌آیدی تلگرام (اختیاری)</label><input type="text" name="telegram_chat_id" class="form-control font-mono" placeholder="123456789"></div>
+        </div>
+        <div>
+          <label class="form-label d-flex justify-content-between"><span>رمز عبور</span><span id="pwStrengthLbl" class="small text-muted"></span></label>
+          <div class="cc-input-wrap"><input type="password" id="regPassInput" name="password" class="form-control font-mono" placeholder="حداقل ۴ کاراکتر" style="padding-left: 38px;" oninput="checkPwStrength(this.value)" required><button type="button" class="cc-eye-btn" onclick="toggleRegPass(this)"><i class="fas fa-eye"></i></button></div>
+          <div class="progress mt-2" style="height: 5px;"><div id="pwStrengthBar" class="progress-bar" style="width: 0%;"></div></div>
+        </div>
+        <div style="position:absolute;left:-9999px;opacity:0;height:0;overflow:hidden;" aria-hidden="true"><input type="text" name="website_hp" tabindex="-1" autocomplete="off"></div>
+        <div>
+          <label class="form-label d-flex justify-content-between align-items-center"><span><i class="fas fa-shield-halved text-primary me-1"></i> کد امنیتی (کپچا)</span></label>
+          <div class="d-flex align-items-center gap-2">
+            <img id="regCaptchaImg" src="{{ url_for('captcha_svg', scope='register') }}" alt="کد امنیتی" style="height:46px;border-radius:10px;border:1px solid var(--border-color);cursor:pointer;" onclick="refreshRegCaptcha()">
+            <button type="button" class="btn btn-sm btn-outline-secondary" style="height:46px;padding:0 12px;" onclick="refreshRegCaptcha()"><i class="fas fa-rotate-right"></i></button>
+            <input type="text" name="captcha_code" class="form-control font-mono text-center fw-bold" placeholder="کد تصویر" maxlength="6" autocomplete="off" dir="ltr" required style="letter-spacing:3px;text-transform:uppercase;">
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary w-100 py-2 mt-1 rounded-pill"><i class="fas fa-check-circle"></i><span>ایجاد حساب و ورود به پنل</span></button>
+      </form>
+      <div class="text-center mt-3 pt-3 border-top small">قبلاً ثبت‌نام کرده‌اید؟ <a href="{{ url_for('login') }}" class="fw-bold text-gold">ورود به حساب</a></div>
+    </div>
+    <div class="cc-auth-visual-pane d-none d-lg-flex">
+      <div>
+        <span class="cc-10g-pill mb-3"><span class="pulse-dot"></span> تحویل زیر ۶۰ ثانیه</span>
+        <h2 class="fw-extrabold mb-3" style="font-size: 1.4rem; line-height: 1.5;">شروع سریع با سرورهای ابری ۱۰ گیگابیت آیرون کور کلود</h2>
+        <ul class="list-unstyled small text-muted d-flex flex-column gap-2 p-0">
+          <li><i class="fas fa-check-circle text-success me-2"></i> انتخاب سیستم‌عامل دلخواه هنگام خرید</li>
+          <li><i class="fas fa-check-circle text-success me-2"></i> ارتقای آنی رم، پردازنده و هارد</li>
+          <li><i class="fas fa-check-circle text-success me-2"></i> پشتیبانی سریع در پنل و تلگرام</li>
+        </ul>
+      </div>
+      <div class="card p-3 mt-4" style="background: rgba(12, 12, 29, 0.65);"><div class="small text-gold fw-bold mb-1">پیشنهاد ویژه آیرون کور کلود</div><div class="small text-muted">سرویس طلایی: 4 Core / 4GB RAM / 2000 GiB Traffic / 10 Gbps</div></div>
+    </div>
+  </div>
+</div>
+<script>
+function pickGender(card) { document.querySelectorAll(".cc-gender-card").forEach(c => c.classList.remove("active")); card.classList.add("active"); card.querySelector("input").checked = true; }
+function toggleRegPass(btn) { const el = document.getElementById("regPassInput"), pw = el.type === "password"; el.type = pw ? "text" : "password"; btn.innerHTML = pw ? '<i class="fas fa-eye-slash"></i>' : '<i class="fas fa-eye"></i>'; }
+function checkPwStrength(val) { const bar = document.getElementById("pwStrengthBar"), lbl = document.getElementById("pwStrengthLbl"); let s = 0; if (val.length >= 4) s += 30; if (val.length >= 8) s += 25; if (/[A-Z]/.test(val) && /[a-z]/.test(val)) s += 25; if (/[0-9!@#$%^&*]/.test(val)) s += 20; bar.style.width = s + "%"; bar.style.background = s < 40 ? "#F43F5E" : (s < 75 ? "#F59E0B" : "#10B981"); lbl.innerHTML = s < 40 ? '<span class="text-danger">ضعیف</span>' : (s < 75 ? '<span class="text-warning">متوسط</span>' : '<span class="text-success">قوی</span>'); }
+function refreshRegCaptcha() { const img = document.getElementById("regCaptchaImg"); if (img) img.src = "{{ url_for('captcha_svg', scope='register') }}?t=" + Date.now(); }
+</script>
+{% endblock %}

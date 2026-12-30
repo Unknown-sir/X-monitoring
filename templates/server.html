@@ -1,1 +1,13 @@
-{% extends "base.html" %}{% block title %}{{ server.name }}{% endblock %}{% block content %}<div class="card p-4"><h3>{{ server.name }} ({{ server.ip }})</h3><div>سقف: {{ 'نامحدود (∞)' if (server.billing_type=='hourly' or not server.traffic_limit) else (server.traffic_limit ~ ' GiB') }} | مصرف: {{ '%.2f'|format(server.traffic_usage) }} GiB</div></div>{% endblock %}
+{% extends "base.html" %}
+{% block title %}مانیتورینگ زنده سرور {{ server.name }} | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex flex-column flex-lg-row justify-content-between align-items-lg-center gap-3 mb-4 anim-fade-up">
+  <div><h2 class="h4 mb-1 fw-bold"><i class="fas fa-server text-primary me-1"></i> مانیتورینگ زنده سرور {{ server.name }}</h2><p class="text-muted mb-0 small font-mono">{{ server.ip }}</p></div>
+  <div class="d-flex flex-wrap gap-2 small">
+    <div class="card px-3 py-2"><span class="text-muted small">حد ترافیک</span><strong>{{ 'نامحدود (∞)' if (server.billing_type=='hourly' or not server.traffic_limit) else (server.traffic_limit ~ ' GiB') }}</strong></div>
+    <div class="card px-3 py-2"><span class="text-muted small">مصرف ثبت‌شده</span><strong>{{ '%.2f'|format(server.traffic_usage or 0) }} GiB</strong></div>
+  </div>
+</div>
+<div class="card p-4" style="height: 360px;"><canvas id="chart"></canvas></div>
+<script>const sid={{ server.id }}, ctx=document.getElementById('chart'); let chart; async function loadSeries(){ const d=await(await fetch(`/api/server/${sid}/series?limit=3600`)).json(); const l=d.map(p=>new Date(p.t).toLocaleTimeString()), v=d.map(p=>p.traffic_gb); if(!chart){ chart=new Chart(ctx,{type:'line',data:{labels:l,datasets:[{label:'ترافیک (GiB)',data:v,borderColor:'#8B5CF6',borderWidth:2,tension:0.35,pointRadius:0}]},options:{animation:false,responsive:true,maintainAspectRatio:false}}); } else { chart.data.labels=l; chart.data.datasets[0].data=v; chart.update(); } } loadSeries(); setInterval(loadSeries, 1000);</script>
+{% endblock %}

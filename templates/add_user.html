@@ -1,1 +1,24 @@
-{% extends "base.html" %}{% block title %}ساخت کاربر{% endblock %}{% block content %}<form method="POST" action="{{ url_for('add_user_page') }}" class="card p-4"><input type="hidden" name="has_perm_matrix" value="1"><h3 class="mb-3">ساخت کاربر جدید</h3>{% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}<div class="row g-3 mb-3"><div class="col-md-3"><input type="text" name="username" class="form-control font-mono" placeholder="username" required></div><div class="col-md-3"><input type="text" name="password" class="form-control font-mono" placeholder="password" required></div><div class="col-md-3"><select name="role" class="form-select"><option value="user">User</option><option value="support">Support</option><option value="sales">Sales</option><option value="admin">Admin</option></select></div><div class="col-md-3"><input type="number" name="wallet_balance" value="0" class="form-control font-mono"></div></div><div class="cc-perm-grid mb-3">{% for mk, ml, mg in panel_modules %}<label class="cc-perm-item"><input type="checkbox" name="perms" value="{{ mk }}"><span>{{ ml }}</span></label>{% endfor %}</div><button class="btn btn-primary rounded-pill">ایجاد کاربر</button></form>{% endblock %}
+{% extends "base.html" %}
+{% block title %}ساخت کاربر و تعیین سطح دسترسی | آیرون کور کلود{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4 anim-fade-up"><h1 class="fw-extrabold m-0" style="font-size: 1.35rem;"><i class="fas fa-user-plus text-primary me-1"></i> ساخت کاربر جدید</h1><a href="{{ url_for('manage_users') }}" class="btn btn-sm btn-outline-secondary rounded-pill">بازگشت</a></div>
+{% if error_msg %}<div class="alert alert-danger">{{ error_msg }}</div>{% endif %}
+<form method="POST" action="{{ url_for('add_user_page') }}"><input type="hidden" name="has_perm_matrix" value="1">
+  <div class="row g-4">
+    <div class="col-xl-4"><div class="card p-4 h-100 d-flex flex-column gap-3">
+      <div><label class="form-label">نام کاربری</label><input type="text" name="username" class="form-control font-mono" required autofocus></div>
+      <div><label class="form-label">رمز عبور</label><input type="text" name="password" class="form-control font-mono" required></div>
+      <div><label class="form-label">نقش سازمانی</label><select id="roleSelectNew" name="role" class="form-select" onchange="applyRolePresetNew(this.value)"><option value="support" selected>پشتیبان فنی</option><option value="sales">فروش و مالی</option><option value="admin">مدیر کامل</option><option value="user">مشتری عادی</option></select></div>
+      <div><label class="form-label">موجودی کیف پول (تومان)</label><input type="number" name="wallet_balance" value="0" class="form-control font-mono"></div>
+      <div><label class="form-label">چت‌آیدی تلگرام</label><input type="text" name="telegram_chat_id" class="form-control font-mono"></div>
+    </div></div>
+    <div class="col-xl-8"><div class="card p-4 h-100">
+      <div class="d-flex justify-content-between mb-3 pb-2 border-bottom"><h3 class="fw-bold m-0" style="font-size: 1.05rem;">دسترسی به بخش‌های پنل</h3><div class="d-flex gap-1"><button type="button" class="btn btn-sm btn-outline-primary" onclick="toggleAllNewPerms(true)">همه</button><button type="button" class="btn btn-sm btn-outline-secondary" onclick="toggleAllNewPerms(false)">هیچ‌کدام</button></div></div>
+      <div class="cc-perm-grid mb-4">{% for m_key, m_label, m_group in panel_modules if m_group == 'staff' %}<label class="cc-perm-item staff-mod"><input type="checkbox" name="perms" value="{{ m_key }}" class="perm-chk-new"><span>{{ m_label }}</span></label>{% endfor %}</div>
+      <div class="cc-perm-grid">{% for m_key, m_label, m_group in panel_modules if m_group == 'client' %}<label class="cc-perm-item client-mod"><input type="checkbox" name="perms" value="{{ m_key }}" class="perm-chk-new"><span>{{ m_label }}</span></label>{% endfor %}</div>
+      <div class="mt-4 pt-3 border-top text-end"><button type="submit" class="btn btn-lg btn-primary rounded-pill px-5">ایجاد کاربر</button></div>
+    </div></div>
+  </div>
+</form>
+<script>const ROLE_PRESETS_NEW = {{ role_presets_json|safe }}; function applyRolePresetNew(r) { const a = new Set(ROLE_PRESETS_NEW[r] || []); document.querySelectorAll(".perm-chk-new").forEach(cb => cb.checked = a.has(cb.value)); } function toggleAllNewPerms(s) { document.querySelectorAll(".perm-chk-new").forEach(cb => cb.checked = s); } document.addEventListener("DOMContentLoaded", () => applyRolePresetNew(document.getElementById("roleSelectNew").value));</script>
+{% endblock %}
