@@ -261,5 +261,168 @@ class TestSecurityAndBilling(unittest.TestCase):
                 pass
 
 
+    def test_live_chat_group_bridge_ticket_notifications_and_24h_stale_close(self):
+        import app as cc_app
+        tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp_db.close()
+        old_db = cc_app.DB_PATH
+        try:
+            cc_app.DB_PATH = tmp_db.name
+            cc_app._WAL_INITIALIZED = False
+            cc_app.init_db()
+
+            cc_app.set_system_setting("admin_chat_id", "111222")
+            cc_app.set_system_setting("support_group_chat_id", "-100999888")
+
+            # 1) Test /set-pogroup command in a supergroup
+            with patch.object(cc_app, "tg_api_request", return_value={"ok": True, "result": {"status": "administrator"}}) as m_tg:
+                cc_app._handle_tg_update({
+                    "message": {
+                        "message_id": 50,
+                        "chat": {"id": -100777666, "type": "supergroup"},
+                        "from": {"id": 111222, "first_name": "Boss", "is_bot": False},
+                        "text": "/set-pogroup",
+                    }
+                })
+                self.assertEqual(cc_app.get_system_settings()["support_group_chat_id"], "-100777666")
+            cc_app.set_system_setting("support_group_chat_id", "-100999888")
+
+            # 2) Test Live Chat visitor message -> forwarded to support_group_chat_id + group Reply -> saved as admin reply
+            conn = cc_app.get_db_connection()
+            c = conn.cursor()
+            c.execute(
+                "INSERT INTO live_chat_sessions (session_token, user_id, visitor_name, visitor_contact, visitor_ip, created_at, updated_at) "
+                "VALUES ('tok123', NULL, 'Ali', '0912000', '1.2.3.4', '2026-12-30 10:00:00', '2026-12-30 10:00:00')"
+            )
+            sess_id = c.lastrowid
+            c.execute(
+                "INSERT INTO live_chat_messages (session_id, sender, sender_name, message_text, tg_message_id, created_at) "
+                "VALUES (?, 'user', 'Ali', 'سلام سرور میخوام', 9001, '2026-12-30 10:00:01')",
+                (sess_id,),
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(cc_app, "tg_api_request", return_value={"ok": True}) as m_tg:
+                cc_app._handle_tg_update({
+                    "message": {
+                        "message_id": 9002,
+                        "chat": {"id": -100999888, "type": "supergroup"},
+                        "from": {"id": 555111, "first_name": "Support", "last_name": "Ali", "is_bot": False},
+                        "reply_to_message": {"message_id": 9001, "text": "💬 پیام جدید چت آنلاین سایت [#CHAT-" + str(sess_id) + "]"},
+                        "text": "سلام در خدمتم بفرمایید",
+                    }
+                })
+                self.assertTrue(m_tg.called)
+
+            conn = cc_app.get_db_connection()
+            c = conn.cursor()
+            rep = c.execute(
+                "SELECT sender, sender_name, message_text FROM live_chat_messages WHERE session_id=? AND sender='admin'",
+                (sess_id,),
+            ).fetchone()
+            self.assertIsNotNone(rep)
+            self.assertEqual(rep[0], "admin")
+            self.assertIn("در خدمتم", rep[2])
+
+            # 3) Test detailed admin Telegram notification on ticket creation & customer reply
+            c.execute("INSERT INTO users (username, password, role, active, full_name, telegram_chat_id, wallet_balance) VALUES ('ali_user', 'x', 'user', 1, 'علی رضایی', '333444', 250000)")
+            uid = c.lastrowid
+            c.execute("INSERT INTO servers (name, ip, username, password, active) VALUES ('srv_test_1', '185.1.1.1', 'root', 'pw', 1)")
+            sid = c.lastrowid
+            now_dt = datetime.datetime(2026, 12, 30, 14, 0, 0)
+            old_25h = (now_dt - datetime.timedelta(hours=25)).strftime("%Y-%m-%d %H:%M")
+            fresh_5h = (now_dt - datetime.timedelta(hours=5)).strftime("%Y-%m-%d %H:%M")
+
+            c.execute(
+                "INSERT INTO web_tickets (user_id, username, subject, message, status, department, priority, server_id, created_at, updated_at) "
+                "VALUES (?, 'ali_user', 'مشکل شبکه سرور', 'پینگ سرور بالا رفته', 'open', 'technical', 'high', ?, ?, ?)",
+                (uid, sid, old_25h, old_25h),
+            )
+            tid_stale = c.lastrowid
+            c.execute(
+                "INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, created_at) "
+                "VALUES (?, 'user', 'ali_user', 'مشتری', 'پینگ سرور بالا رفته', ?)",
+                (tid_stale, old_25h),
+            )
+
+            c.execute(
+                "INSERT INTO web_tickets (user_id, username, subject, message, status, department, priority, created_at, updated_at) "
+                "VALUES (?, 'ali_user', 'سوال فروش', 'تخفیف دارید؟', 'open', 'sales', 'medium', ?, ?)",
+                (uid, fresh_5h, fresh_5h),
+            )
+            tid_fresh = c.lastrowid
+            conn.commit()
+
+            calls = []
+            def _fake_tg(method, data=None, files=None, timeout=18):
+                calls.append((method, dict(data or {})))
+                return {"ok": True, "result": {"message_id": 700 + len(calls)}}
+
+            with patch.object(cc_app, "tg_api_request", side_effect=_fake_tg):
+                res_n = cc_app.notify_ticket_telegram(c, tid_stale, "new_from_customer", "ali_user", "پینگ سرور بالا رفته", "مشتری")
+                self.assertTrue(res_n["admin_notified"])
+                self.assertEqual(calls[-1][1]["chat_id"], "111222")
+                self.assertIn(f"#{tid_stale}", calls[-1][1]["text"])
+                self.assertIn("ali_user", calls[-1][1]["text"])
+                self.assertIn("srv_test_1", calls[-1][1]["text"])
+                self.assertIn(f"ticket_close:{tid_stale}", calls[-1][1]["reply_markup"])
+
+                # 4) Test 24h stale open ticket monitor -> sends ONLY tid_stale to support_group_chat_id with glass Close button
+                calls.clear()
+                st_res = cc_app.check_and_notify_stale_open_tickets(c, now_dt=now_dt)
+                self.assertEqual(st_res["stale_tickets_notified"], 1)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][1]["chat_id"], "-100999888")
+                self.assertIn(f"#{tid_stale}", calls[0][1]["text"])
+                self.assertIn("۲۴ ساعت", calls[0][1]["text"])
+                self.assertIn(f"ticket_close:{tid_stale}", calls[0][1]["reply_markup"])
+
+                # Must NOT send duplicate alert on second cycle
+                calls.clear()
+                st_res2 = cc_app.check_and_notify_stale_open_tickets(c, now_dt=now_dt + datetime.timedelta(minutes=5))
+                self.assertEqual(st_res2["stale_tickets_notified"], 0)
+                self.assertEqual(len(calls), 0)
+                conn.commit()
+            conn.close()
+
+            # 5) Test clicking the inline glass Close button in the support group
+            calls.clear()
+            with patch.object(cc_app, "tg_api_request", side_effect=_fake_tg):
+                cc_app._handle_tg_update({
+                    "callback_query": {
+                        "id": "cq_99",
+                        "from": {"id": 555111, "first_name": "Agent", "last_name": "Reza"},
+                        "data": f"ticket_close:{tid_stale}",
+                        "message": {
+                            "message_id": 701,
+                            "chat": {"id": -100999888, "type": "supergroup"},
+                            "text": f"هشدار تیکت باز #{tid_stale}",
+                        },
+                    }
+                })
+
+            conn = cc_app.get_db_connection()
+            c = conn.cursor()
+            st_after = c.execute("SELECT status FROM web_tickets WHERE id=?", (tid_stale,)).fetchone()[0]
+            self.assertEqual(st_after, "closed")
+            close_msg = c.execute("SELECT message FROM ticket_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 1", (tid_stale,)).fetchone()[0]
+            self.assertIn("Agent Reza", close_msg)
+            conn.close()
+
+            # Verify Telegram edited message to remove inline keyboard & notified customer
+            methods = [m for m, _ in calls]
+            self.assertIn("editMessageText", methods)
+            self.assertIn("answerCallbackQuery", methods)
+            self.assertTrue(any(d.get("chat_id") == "333444" for m, d in calls if m == "sendMessage"))
+        finally:
+            cc_app.DB_PATH = old_db
+            cc_app._WAL_INITIALIZED = False
+            try:
+                os.unlink(tmp_db.name)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import hashlib
+import html
 import asyncio
 import datetime
 import ipaddress
@@ -335,7 +336,7 @@ def init_db():
     c.execute("CREATE TABLE IF NOT EXISTS ticket_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, sender_role TEXT NOT NULL DEFAULT 'user', sender_name TEXT NOT NULL, sender_badge TEXT DEFAULT NULL, message TEXT NOT NULL, attachment_filename TEXT DEFAULT NULL, created_at TEXT NOT NULL)")
     c.execute("PRAGMA table_info(web_tickets)")
     wt_cols = [info[1] for info in c.fetchall()]
-    for col_n, col_t in [("department", "TEXT DEFAULT 'technical'"), ("priority", "TEXT DEFAULT 'medium'"), ("server_id", "INTEGER DEFAULT NULL"), ("internal_note", "TEXT DEFAULT NULL"), ("updated_at", "TEXT DEFAULT NULL")]:
+    for col_n, col_t in [("department", "TEXT DEFAULT 'technical'"), ("priority", "TEXT DEFAULT 'medium'"), ("server_id", "INTEGER DEFAULT NULL"), ("internal_note", "TEXT DEFAULT NULL"), ("updated_at", "TEXT DEFAULT NULL"), ("stale_24h_notified_at", "TEXT DEFAULT NULL")]:
         if col_n not in wt_cols:
             try:
                 c.execute(f"ALTER TABLE web_tickets ADD COLUMN {col_n} {col_t}")
@@ -731,7 +732,7 @@ def startup_check():
 def get_system_settings() -> dict:
     defaults = {
         "telegram_proxy": DEFAULT_TELEGRAM_PROXY, "telegram_bot_token": TELEGRAM_TOKEN if TELEGRAM_TOKEN != "YOUR_BOT_TOKEN" else "",
-        "telegram_bot_username": "", "admin_chat_id": ADMIN_CHAT_ID if ADMIN_CHAT_ID != "YOUR_CHAT_ID" else "",
+        "telegram_bot_username": "", "admin_chat_id": ADMIN_CHAT_ID if ADMIN_CHAT_ID != "YOUR_CHAT_ID" else "", "support_group_chat_id": "",
         "bank_card_number": "6037-9975-0000-0000", "bank_card_holder": "مدیریت آیرون کور کلود",
         "bank_sheba": "IR000000000000000000000000", "bank_name": "بانک ملی / ملت",
         "require_kyc_global": "0", "kyc_auto_approve": "1",
@@ -1530,7 +1531,244 @@ def create_system_alert_ticket(
     )
     if user_tg_chat_id and str(user_tg_chat_id).strip() and str(user_tg_chat_id).strip() != "YOUR_CHAT_ID":
         send_telegram_alert(str(user_tg_chat_id).strip(), f"🔔 *{subject}*\n(تیکت خودکار #{tid})\n\n{message}")
+    notify_ticket_telegram(c, tid, "new_from_system", "system_alert", message, sender_badge="سیستم هشدار هوشمند")
     return tid
+
+TICKET_STATUS_LABELS_FA = {
+    "open": "باز (منتظر پاسخ)",
+    "pending": "در حال بررسی",
+    "answered": "پاسخ داده شده",
+    "closed": "بسته شده",
+}
+
+
+def _parse_dt_flexible(dt_str: str | None) -> datetime.datetime | None:
+    if not dt_str:
+        return None
+    s = str(dt_str).strip().replace("Z", "")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(s[:19], fmt)
+        except Exception:
+            pass
+    try:
+        return datetime.datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def notify_ticket_telegram(
+    c,
+    ticket_id: int,
+    event_kind: str,
+    actor_name: str,
+    message_text: str,
+    sender_badge: str = "",
+) -> dict:
+    """
+    Sends detailed Telegram notifications whenever ANY ticket is created or replied to:
+    - Always notifies `admin_chat_id` with full ticket metadata + inline close button.
+    - Also notifies the customer (`users.telegram_chat_id`) when staff creates or replies to a ticket.
+    """
+    row = c.execute(
+        """SELECT t.id, t.user_id, t.username, t.subject, t.status, t.department, t.priority,
+                  t.server_id, t.created_at, s.name, s.ip,
+                  COALESCE(u.full_name, ''), u.telegram_chat_id, COALESCE(u.wallet_balance, 0)
+           FROM web_tickets t
+           LEFT JOIN servers s ON t.server_id = s.id
+           LEFT JOIN users u ON t.user_id = u.id
+           WHERE t.id=?""",
+        (int(ticket_id),),
+    ).fetchone()
+    if not row:
+        return {"admin_notified": False, "user_notified": False}
+
+    (tid, uid, uname, subj, st, dept, prio, srv_id, created_at,
+     srv_name, srv_ip, full_name, user_tg, wallet_bal) = row
+
+    dept_fa = DEPT_LABELS.get(dept or "technical", dept or "پشتیبانی فنی")
+    prio_fa = PRIORITY_LABELS.get(prio or "medium", prio or "متوسط")
+    st_fa = TICKET_STATUS_LABELS_FA.get(st or "open", st or "باز")
+
+    event_titles = {
+        "new_from_customer": "🎫 تیکت جدید توسط مشتری ثبت شد",
+        "new_from_staff": "📩 تیکت جدید از طرف پشتیبانی/مدیریت برای مشتری ثبت شد",
+        "new_from_system": "🔔 تیکت هشدار خودکار سیستم ثبت شد",
+        "reply_from_customer": "💬 پاسخ جدید مشتری روی تیکت دریافت شد",
+        "reply_from_staff": "👨‍💻 پاسخ جدید کارشناس/مدیر روی تیکت ثبت شد",
+    }
+    header_txt = event_titles.get(event_kind, "🎫 رویداد جدید تیکت")
+    esc = html.escape
+    cust_disp = f"{esc(full_name)} (<code>{esc(uname)}</code>)" if full_name else f"<code>{esc(uname)}</code>"
+    srv_line = f"\n🖥️ <b>سرور مرتبط:</b> {esc(srv_name)} (<code>{esc(srv_ip)}</code>)" if srv_name else ""
+    badge_part = f" ({esc(sender_badge)})" if sender_badge else ""
+    snippet = esc((message_text or "").strip()[:650])
+    if len((message_text or "").strip()) > 650:
+        snippet += "..."
+
+    admin_text = (
+        f"<b>{esc(header_txt)}</b>\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"🆔 <b>شماره تیکت:</b> <code>#{tid}</code>\n"
+        f"📌 <b>موضوع:</b> {esc(subj)}\n"
+        f"👤 <b>مشتری:</b> {cust_disp} | 💰 <code>{int(wallet_bal or 0):,} ت</code>\n"
+        f"🏢 <b>بخش:</b> {esc(dept_fa)} | ⚡ <b>اولویت:</b> {esc(prio_fa)}\n"
+        f"📍 <b>وضعیت:</b> {esc(st_fa)}{srv_line}\n"
+        f"✍️ <b>ارسال‌کننده:</b> <code>{esc(actor_name)}</code>{badge_part}\n"
+        f"🕒 <b>زمان ثبت تیکت:</b> <code>{esc(created_at or '')}</code>\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"📝 <b>متن پیام:</b>\n{snippet}"
+    )
+
+    cfg = get_system_settings()
+    admin_chat = (cfg.get("admin_chat_id") or "").strip()
+    admin_ok = False
+    user_ok = False
+
+    if admin_chat and admin_chat != "YOUR_CHAT_ID":
+        kb = {"inline_keyboard": [[{"text": f"🔒 بستن تیکت (#{tid})", "callback_data": f"ticket_close:{tid}"}]]} if st != "closed" else {"inline_keyboard": []}
+        res_adm = tg_api_request(
+            "sendMessage",
+            data={
+                "chat_id": admin_chat,
+                "text": admin_text,
+                "parse_mode": "HTML",
+                "reply_markup": json.dumps(kb),
+            },
+        )
+        admin_ok = bool(res_adm.get("ok"))
+
+    if event_kind in ("new_from_staff", "reply_from_staff") and user_tg and str(user_tg).strip() and str(user_tg).strip() != "YOUR_CHAT_ID":
+        u_title = f"📩 تیکت جدید #{tid} از طرف {esc(sender_badge or 'پشتیبانی')}" if event_kind == "new_from_staff" else f"💬 پاسخ جدید به تیکت #{tid}"
+        u_text = (
+            f"<b>{u_title}</b>\n\n"
+            f"📌 <b>موضوع:</b> {esc(subj)}\n"
+            f"🏢 <b>بخش:</b> {esc(dept_fa)}\n"
+            f"📝 <b>پیام:</b>\n{snippet}"
+        )
+        res_u = tg_api_request("sendMessage", data={"chat_id": str(user_tg).strip(), "text": u_text, "parse_mode": "HTML"})
+        user_ok = bool(res_u.get("ok"))
+
+    return {"admin_notified": admin_ok, "user_notified": user_ok}
+
+
+def close_ticket_from_telegram(ticket_id: int, actor_name: str = "پشتیبانی تلگرام") -> tuple[bool, str]:
+    """Closes an open ticket from Telegram inline button, logs a closing note, and notifies the customer."""
+    now_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    conn = get_db_connection()
+    c = conn.cursor()
+    row = c.execute(
+        "SELECT t.id, t.user_id, t.username, t.subject, t.status, u.telegram_chat_id "
+        "FROM web_tickets t LEFT JOIN users u ON t.user_id = u.id WHERE t.id=?",
+        (int(ticket_id),),
+    ).fetchone()
+    if not row:
+        conn.close()
+        return False, f"تیکت #{ticket_id} یافت نشد."
+    tid, uid, uname, subj, st, user_tg = row
+    if st == "closed":
+        conn.close()
+        return False, f"تیکت #{tid} قبلاً بسته شده است."
+
+    c.execute("UPDATE web_tickets SET status='closed', updated_at=? WHERE id=?", (now_str, tid))
+    close_note = f"این تیکت توسط {actor_name} از طریق گروه پشتیبانی تلگرام بسته شد."
+    c.execute(
+        "INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, created_at) "
+        "VALUES (?, 'admin', ?, 'پشتیبانی تلگرام', ?, ?)",
+        (tid, actor_name[:120], close_note, now_str),
+    )
+    conn.commit()
+    conn.close()
+
+    if user_tg and str(user_tg).strip() and str(user_tg).strip() != "YOUR_CHAT_ID":
+        esc = html.escape
+        tg_api_request(
+            "sendMessage",
+            data={
+                "chat_id": str(user_tg).strip(),
+                "text": f"🔒 <b>تیکت #{tid} بسته شد</b>\n\n📌 <b>موضوع:</b> {esc(subj)}\nدر صورت نیاز مجدد می‌توانید از پنل کاربری تیکت را بازگشایی یا تیکت جدید ثبت کنید.",
+                "parse_mode": "HTML",
+            },
+        )
+    return True, f"✅ تیکت #{tid} («{subj}») با موفقیت بسته شد."
+
+
+def check_and_notify_stale_open_tickets(c, now_dt: datetime.datetime | None = None) -> dict:
+    """
+    Finds any ticket that has remained open (status != 'closed') for >= 24 hours without being closed
+    by the customer, and posts its full details to the support group with an inline glass Close button.
+    """
+    now_dt = now_dt or datetime.datetime.utcnow()
+    now_iso = now_dt.isoformat()
+    cfg = get_system_settings()
+    target_chat = (cfg.get("support_group_chat_id") or "").strip() or (cfg.get("admin_chat_id") or "").strip()
+    if not target_chat or target_chat == "YOUR_CHAT_ID":
+        return {"stale_tickets_notified": 0}
+
+    rows = c.execute(
+        """SELECT t.id, t.user_id, t.username, t.subject, t.message, t.status, t.department, t.priority,
+                  t.server_id, t.created_at, t.updated_at, s.name, s.ip, COALESCE(u.full_name, '')
+           FROM web_tickets t
+           LEFT JOIN servers s ON t.server_id = s.id
+           LEFT JOIN users u ON t.user_id = u.id
+           WHERE COALESCE(t.status, 'open') != 'closed'
+             AND (t.stale_24h_notified_at IS NULL OR t.stale_24h_notified_at = '')"""
+    ).fetchall()
+
+    notified = 0
+    esc = html.escape
+    for row in rows:
+        (tid, uid, uname, subj, init_msg, st, dept, prio, srv_id, created_at, updated_at, srv_name, srv_ip, full_name) = row
+        opened_dt = _parse_dt_flexible(created_at)
+        if not opened_dt:
+            continue
+        elapsed_hours = (now_dt - opened_dt).total_seconds() / 3600.0
+        if elapsed_hours < 24.0:
+            continue
+
+        last_m = c.execute(
+            "SELECT message, sender_name FROM ticket_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        last_txt = (last_m[0] if last_m and last_m[0] else init_msg) or ""
+        last_snippet = esc(last_txt.strip()[:450]) + ("..." if len(last_txt.strip()) > 450 else "")
+
+        dept_fa = DEPT_LABELS.get(dept or "technical", dept or "پشتیبانی فنی")
+        prio_fa = PRIORITY_LABELS.get(prio or "medium", prio or "متوسط")
+        st_fa = TICKET_STATUS_LABELS_FA.get(st or "open", st or "باز")
+        cust_disp = f"{esc(full_name)} (<code>{esc(uname)}</code>)" if full_name else f"<code>{esc(uname)}</code>"
+        srv_line = f"\n🖥️ <b>سرور مرتبط:</b> {esc(srv_name)} (<code>{esc(srv_ip)}</code>)" if srv_name else ""
+        hours_int = int(elapsed_hours)
+
+        text = (
+            f"⏰ <b>هشدار تیکت باز بیش از ۲۴ ساعت</b>\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"🆔 <b>شماره تیکت:</b> <code>#{tid}</code>\n"
+            f"📌 <b>موضوع:</b> {esc(subj)}\n"
+            f"👤 <b>مشتری:</b> {cust_disp}\n"
+            f"🏢 <b>بخش:</b> {esc(dept_fa)} | ⚡ <b>اولویت:</b> {esc(prio_fa)}\n"
+            f"📍 <b>وضعیت فعلی:</b> {esc(st_fa)}{srv_line}\n"
+            f"🕒 <b>مدت باز ماندن:</b> حدود <b>{hours_int} ساعت</b> (ثبت: <code>{esc(created_at or '')}</code>)\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"💬 <b>آخرین پیام:</b>\n{last_snippet}\n\n"
+            f"این تیکت بیش از ۲۴ ساعت است که توسط مشتری بسته نشده است. برای بستن تیکت از دکمه زیر استفاده کنید:"
+        )
+        kb = {"inline_keyboard": [[{"text": f"🔒 بستن تیکت (#{tid})", "callback_data": f"ticket_close:{tid}"}]]}
+        res = tg_api_request(
+            "sendMessage",
+            data={
+                "chat_id": target_chat,
+                "text": text,
+                "parse_mode": "HTML",
+                "reply_markup": json.dumps(kb),
+            },
+        )
+        if res.get("ok"):
+            c.execute("UPDATE web_tickets SET stale_24h_notified_at=? WHERE id=?", (now_iso, tid))
+            notified += 1
+
+    return {"stale_tickets_notified": notified}
+
 
 
 def _format_duration_fa(hours_val: float) -> str:
@@ -2939,12 +3177,16 @@ def tickets_page():
                 t_uname = tu[1] if tu else f"user_{t_uid}"
                 c.execute("INSERT INTO web_tickets (user_id, username, subject, message, admin_reply, status, department, priority, server_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'answered', ?, ?, ?, ?, ?)", (t_uid, t_uname, subject, message, message, dept, prio, server_id, now_iso, now_iso))
                 tid = c.lastrowid
-                c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, attachment_filename, created_at) VALUES (?, 'admin', ?, ?, ?, ?, ?)", (tid, session.get("username", "admin"), DEPT_LABELS.get(dept, "پشتیبانی"), message, attach_name, now_iso))
+                staff_badge = DEPT_LABELS.get(dept, "پشتیبانی")
+                c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, attachment_filename, created_at) VALUES (?, 'admin', ?, ?, ?, ?, ?)", (tid, session.get("username", "admin"), staff_badge, message, attach_name, now_iso))
+                conn.commit()
+                notify_ticket_telegram(c, tid, "new_from_staff", session.get("username", "admin"), message, sender_badge=staff_badge)
             else:
                 c.execute("INSERT INTO web_tickets (user_id, username, subject, message, status, department, priority, server_id, created_at, updated_at) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)", (session["user_id"], session.get("username", "User"), subject, message, dept, prio, server_id, now_iso, now_iso))
                 tid = c.lastrowid
                 c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, attachment_filename, created_at) VALUES (?, 'user', ?, 'مشتری', ?, ?, ?)", (tid, session.get("username", "User"), message, attach_name, now_iso))
-            conn.commit()
+                conn.commit()
+                notify_ticket_telegram(c, tid, "new_from_customer", session.get("username", "User"), message, sender_badge="مشتری")
             conn.close()
             return redirect(url_for("ticket_detail_page", ticket_id=tid))
     if session.get("role") in ["admin", "owner"]:
@@ -2979,8 +3221,10 @@ def admin_tickets_page():
             now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
             c.execute("INSERT INTO web_tickets (user_id, username, subject, message, admin_reply, status, department, priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'answered', ?, ?, ?, ?)", (u_row[0], u_row[1], subj, msg, msg, dept, prio, now_iso, now_iso))
             tid = c.lastrowid
-            c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, created_at) VALUES (?, 'admin', ?, 'پشتیبانی', ?, ?)", (tid, session.get("username", "admin"), msg, now_iso))
+            s_badge = (request.form.get("sender_badge") or DEPT_LABELS.get(dept, "پشتیبانی آیرون کور کلود")).strip()
+            c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, created_at) VALUES (?, 'admin', ?, ?, ?, ?)", (tid, session.get("username", "admin"), s_badge, msg, now_iso))
             conn.commit()
+            notify_ticket_telegram(c, tid, "new_from_staff", session.get("username", "admin"), msg, sender_badge=s_badge)
             conn.close()
             return redirect(url_for("ticket_detail_page", ticket_id=tid))
     f_status = request.args.get("status", "all").strip()
@@ -3043,14 +3287,22 @@ def ticket_detail_page(ticket_id):
         elif fa == "close_ticket":
             c.execute("UPDATE web_tickets SET status='closed', updated_at=? WHERE id=?", (now_iso, ticket_id))
         elif fa == "reopen_ticket":
-            c.execute("UPDATE web_tickets SET status='open', updated_at=? WHERE id=?", (now_iso, ticket_id))
+            c.execute("UPDATE web_tickets SET status='open', stale_24h_notified_at=NULL, updated_at=? WHERE id=?", (now_iso, ticket_id))
         elif fa == "reply":
             msg_text = request.form.get("message", "").strip()
+            attach_name = None
+            af = request.files.get("attachment_file")
+            if af and af.filename:
+                ok_f, res_f = save_validated_receipt(af, session["user_id"])
+                if ok_f:
+                    attach_name = res_f
             if msg_text:
                 sr = "admin" if is_staff else "user"
                 sb = request.form.get("sender_badge", "پشتیبانی").strip() if is_staff else "مشتری"
                 c.execute("UPDATE web_tickets SET admin_reply=CASE WHEN ?='admin' THEN ? ELSE admin_reply END, status=?, updated_at=? WHERE id=?", (sr, msg_text, request.form.get("next_status", "answered") if is_staff else "open", now_iso, ticket_id))
-                c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, created_at) VALUES (?, ?, ?, ?, ?, ?)", (ticket_id, sr, session.get("username", "User"), sb, msg_text, now_iso))
+                c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, attachment_filename, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (ticket_id, sr, session.get("username", "User"), sb, msg_text, attach_name, now_iso))
+                conn.commit()
+                notify_ticket_telegram(c, ticket_id, "reply_from_staff" if is_staff else "reply_from_customer", session.get("username", "User"), msg_text, sender_badge=sb)
         conn.commit()
         conn.close()
         return redirect(url_for("ticket_detail_page", ticket_id=ticket_id))
@@ -3078,8 +3330,10 @@ def reply_web_ticket(ticket_id):
         conn = get_db_connection()
         c = conn.cursor()
         c.execute("UPDATE web_tickets SET admin_reply=?, status='answered', updated_at=? WHERE id=?", (rt, now_iso, ticket_id))
-        c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, created_at) VALUES (?, 'admin', ?, 'پشتیبانی', ?, ?)", (ticket_id, session.get("username", "admin"), rt, now_iso))
+        sb_r = (request.form.get("sender_badge") or "پشتیبانی آیرون کور کلود").strip()
+        c.execute("INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, sender_badge, message, created_at) VALUES (?, 'admin', ?, ?, ?, ?)", (ticket_id, session.get("username", "admin"), sb_r, rt, now_iso))
         conn.commit()
+        notify_ticket_telegram(c, ticket_id, "reply_from_staff", session.get("username", "admin"), rt, sender_badge=sb_r)
         conn.close()
     return redirect(request.referrer or url_for("admin_tickets_page"))
 
@@ -3314,17 +3568,35 @@ def apply_security_headers(response):
 @app.route("/api/live_chat/send", methods=["POST"])
 def api_live_chat_send():
     visitor_ip = get_client_ip()
+    if visitor_ip:
+        now_ts = time.time()
+        with _LIVE_CHAT_RATE_LOCK:
+            hist = [t for t in _LIVE_CHAT_RATE_WINDOW.get(visitor_ip, []) if now_ts - t < 60.0]
+            if len(hist) >= 12:
+                _LIVE_CHAT_RATE_WINDOW[visitor_ip] = hist
+                return jsonify({"ok": False, "error": "تعداد پیام‌های ارسالی بیش از حد مجاز است. لطفاً یک دقیقه دیگر تلاش کنید."}), 429
+            hist.append(now_ts)
+            _LIVE_CHAT_RATE_WINDOW[visitor_ip] = hist
+
     data = request.get_json(silent=True) or {}
     msg_text = (data.get("message") or "").strip()[:2000]
     if not msg_text:
         return jsonify({"ok": False, "error": "متن پیام خالی است."}), 400
-    token = (data.get("session_token") or "").strip() or uuid.uuid4().hex
+    token = (data.get("session_token") or "").strip()
+    if not token or len(token) > 80:
+        token = uuid.uuid4().hex
     user_id = session.get("user_id")
-    v_name = (session.get("username") or "کاربر پنل") if user_id else (data.get("visitor_name") or "مهمان سایت").strip()[:60]
-    v_contact = (data.get("visitor_contact") or "").strip()[:80]
+    if user_id:
+        v_name = (session.get("full_name") or session.get("username") or "کاربر پنل").strip()
+        v_contact = (data.get("visitor_contact") or f"User: {session.get('username', '')}").strip()[:80]
+    else:
+        v_name = (data.get("visitor_name") or "مهمان سایت").strip()[:60]
+        v_contact = (data.get("visitor_contact") or "").strip()[:80]
+
     if contains_malicious_payload(msg_text, v_name, v_contact):
         record_attack_strike(visitor_ip, source="live_chat", immediate=True)
         return jsonify({"ok": False, "error": "پیام غیرمجاز است."}), 400
+
     now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db_connection()
     c = conn.cursor()
@@ -3332,15 +3604,49 @@ def api_live_chat_send():
     srow = c.fetchone()
     if srow:
         sess_id = srow[0]
-        c.execute("UPDATE live_chat_sessions SET updated_at=? WHERE id=?", (now_iso, sess_id))
+        c.execute(
+            "UPDATE live_chat_sessions SET updated_at=?, user_id=COALESCE(user_id, ?), visitor_name=?, "
+            "visitor_contact=COALESCE(NULLIF(?, ''), visitor_contact), visitor_ip=COALESCE(NULLIF(?, ''), visitor_ip) WHERE id=?",
+            (now_iso, user_id, v_name, v_contact, visitor_ip, sess_id),
+        )
     else:
-        c.execute("INSERT INTO live_chat_sessions (session_token, user_id, visitor_name, visitor_contact, visitor_ip, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (token, user_id, v_name, v_contact, visitor_ip, now_iso, now_iso))
+        c.execute(
+            "INSERT INTO live_chat_sessions (session_token, user_id, visitor_name, visitor_contact, visitor_ip, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (token, user_id, v_name, v_contact, visitor_ip, now_iso, now_iso),
+        )
         sess_id = c.lastrowid
-    c.execute("INSERT INTO live_chat_messages (session_id, sender, sender_name, message_text, created_at) VALUES (?, 'user', ?, ?, ?)", (sess_id, v_name, msg_text, now_iso))
+
+    c.execute(
+        "INSERT INTO live_chat_messages (session_id, sender, sender_name, message_text, created_at) VALUES (?, 'user', ?, ?, ?)",
+        (sess_id, v_name, msg_text, now_iso),
+    )
     msg_id = c.lastrowid
     conn.commit()
+
+    cfg = get_system_settings()
+    target_group = (cfg.get("support_group_chat_id") or "").strip() or (cfg.get("admin_chat_id") or "").strip()
+    if target_group and target_group != "YOUR_CHAT_ID":
+        tg_text = (
+            f"💬 پیام جدید چت آنلاین سایت [#CHAT-{sess_id}]\n"
+            f"👤 نام: {v_name}\n"
+            f"📱 تماس/شناسه: {v_contact or 'ثبت نشده'}\n"
+            f"🌐 IP: {visitor_ip or 'نامشخص'}\n"
+            f"───────────────\n"
+            f"{msg_text}\n"
+            f"───────────────\n"
+            f"↩️ برای پاسخ روی همین پیام Reply کنید | برای مسدودسازی IP با /ban Reply کنید."
+        )
+        tg_res = tg_api_request("sendMessage", data={"chat_id": target_group, "text": tg_text})
+        if tg_res.get("ok") and tg_res.get("result", {}).get("message_id"):
+            c.execute("UPDATE live_chat_messages SET tg_message_id=? WHERE id=?", (int(tg_res["result"]["message_id"]), msg_id))
+            conn.commit()
+        else:
+            logging.warning("Live chat Telegram forward failed (chat=%s): %s", target_group, tg_res.get("description"))
     conn.close()
-    return jsonify({"ok": True, "session_token": token, "session_id": sess_id, "message": {"id": msg_id, "sender": "user", "sender_name": v_name, "message_text": msg_text, "created_at": now_iso}})
+    return jsonify({
+        "ok": True, "session_token": token, "session_id": sess_id,
+        "message": {"id": msg_id, "sender": "user", "sender_name": v_name, "message_text": msg_text, "created_at": now_iso},
+    })
 
 
 @app.route("/api/live_chat/messages", methods=["GET"])
@@ -3720,8 +4026,11 @@ def run_hourly_billing_cycle(now_dt: datetime.datetime | None = None) -> dict:
 
     # 4. Smart low-wallet & low-traffic automated warning tickets
     alert_stats = check_and_send_smart_alert_tickets(c, now_dt=now_dt)
+    # 5. Stale open tickets (>24h not closed by customer) -> support group with inline Close button
+    stale_stats = check_and_notify_stale_open_tickets(c, now_dt=now_dt)
     conn.commit()
     stats.update(alert_stats)
+    stats.update(stale_stats)
 
     conn.close()
     return stats
@@ -4678,45 +4987,289 @@ def send_telegram_alert(chat_id: str | int, text: str):
 
 
 def _handle_tg_update(upd: dict):
-    admin_chat = (get_system_settings().get("admin_chat_id") or "").strip()
+    cfg = get_system_settings()
+    admin_chat = (cfg.get("admin_chat_id") or "").strip()
+    support_group = (cfg.get("support_group_chat_id") or "").strip()
+
     if "callback_query" in upd:
         cq = upd["callback_query"]
-        cq_id, data, msg = cq.get("id"), cq.get("data", ""), cq.get("message", {})
-        chat_id, mid = str(msg.get("chat", {}).get("id", "")), msg.get("message_id")
+        cq_id = cq.get("id")
+        data = cq.get("data", "")
+        msg = cq.get("message", {})
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        mid = msg.get("message_id")
+        from_user = cq.get("from") or {}
+        sender_id = str(from_user.get("id", ""))
+        actor_name = (
+            f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip()
+            or from_user.get("username")
+            or "پشتیبانی تلگرام"
+        )
+
+        # Inline button: Close Ticket (#ID) from Support Group or Admin Chat
+        if data.startswith("ticket_close:"):
+            allowed = False
+            if admin_chat and (chat_id == admin_chat or sender_id == admin_chat):
+                allowed = True
+            elif support_group and chat_id == support_group:
+                allowed = True
+            elif sender_id and chat_id:
+                st_m = (tg_api_request("getChatMember", data={"chat_id": chat_id, "user_id": sender_id}).get("result") or {}).get("status", "")
+                if st_m in ("creator", "administrator"):
+                    allowed = True
+            if not allowed:
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⛔ دسترسی مجاز نیست.", "show_alert": True})
+                return
+            try:
+                tid = int(data.split(":", 1)[1])
+            except ValueError:
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "شناسه تیکت نامعتبر است.", "show_alert": True})
+                return
+            ok_cl, cl_msg = close_ticket_from_telegram(tid, actor_name=actor_name)
+            if mid and chat_id:
+                orig_text = msg.get("text") or ""
+                status_footer = f"\n\n✅ <b>بسته شد توسط {html.escape(actor_name)}</b>" if ok_cl else f"\n\nℹ️ <b>{html.escape(cl_msg)}</b>"
+                if orig_text:
+                    tg_api_request(
+                        "editMessageText",
+                        data={
+                            "chat_id": chat_id,
+                            "message_id": mid,
+                            "text": html.escape(orig_text) + status_footer,
+                            "parse_mode": "HTML",
+                            "reply_markup": json.dumps({"inline_keyboard": []}),
+                        },
+                    )
+                else:
+                    tg_api_request(
+                        "editMessageReplyMarkup",
+                        data={"chat_id": chat_id, "message_id": mid, "reply_markup": json.dumps({"inline_keyboard": []})},
+                    )
+            tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": cl_msg[:190], "show_alert": True})
+            return
+
         if data.startswith(("pwreset_approve:", "pwreset_reject:")):
             if admin_chat and chat_id != admin_chat:
-                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "فقط مدیر", "show_alert": True})
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⛔ فقط مدیر مجاز است.", "show_alert": True})
                 return
             act, rid = data.split(":", 1)
-            _, pr_msg = decide_password_reset_request(int(rid), "approve" if act == "pwreset_approve" else "reject", "ربات تلگرام")
+            _, pr_msg = decide_password_reset_request(int(rid), "approve" if act == "pwreset_approve" else "reject", "ربات تلگرام مدیر")
+            if mid:
+                tg_api_request("editMessageReplyMarkup", data={"chat_id": chat_id, "message_id": mid, "reply_markup": json.dumps({"inline_keyboard": []})})
             tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": pr_msg[:190], "show_alert": True})
+            send_telegram_alert(chat_id, pr_msg)
             return
+
+        if data.startswith(("kyc_ban:", "kyc_unban:", "kyc_verify:")):
+            if admin_chat and chat_id != admin_chat:
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⛔ فقط مدیر مجاز است.", "show_alert": True})
+                return
+            action_part, uid_part = data.split(":", 1)
+            target_uid = int(uid_part)
+            if action_part == "kyc_ban":
+                ok_res, res_msg = ban_or_unban_user(target_uid, ban=True, reason="مسدودشده در بررسی احراز هویت", actor="ربات تلگرام")
+                if ok_res and mid:
+                    tg_api_request("editMessageReplyMarkup", data={"chat_id": chat_id, "message_id": mid, "reply_markup": json.dumps({"inline_keyboard": [[{"text": "✅ رفع بن کاربر", "callback_data": f"kyc_unban:{target_uid}"}]]})})
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": res_msg[:190], "show_alert": True})
+                return
+            if action_part == "kyc_unban":
+                ok_res, res_msg = ban_or_unban_user(target_uid, ban=False, actor="ربات تلگرام")
+                if ok_res and mid:
+                    tg_api_request("editMessageReplyMarkup", data={"chat_id": chat_id, "message_id": mid, "reply_markup": json.dumps({"inline_keyboard": [[{"text": "🚫 بن کردن کاربر", "callback_data": f"kyc_ban:{target_uid}"}]]})})
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": res_msg[:190], "show_alert": True})
+                return
+            conn = get_db_connection()
+            conn.cursor().execute("UPDATE users SET kyc_status='verified', kyc_reject_reason=NULL WHERE id=?", (target_uid,))
+            conn.commit()
+            conn.close()
+            if mid:
+                tg_api_request("editMessageReplyMarkup", data={"chat_id": chat_id, "message_id": mid, "reply_markup": json.dumps({"inline_keyboard": [[{"text": "🚫 بن کردن کاربر", "callback_data": f"kyc_ban:{target_uid}"}]]})})
+            tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": f"✅ احراز هویت کاربر #{target_uid} تایید شد.", "show_alert": True})
+            return
+
         if data.startswith("pay_approve:"):
             if admin_chat and chat_id != admin_chat:
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⛔ فقط مدیر مجاز است.", "show_alert": True})
                 return
             _, rmsg = decide_payment_request(int(data.split(":")[1]), "approve", "ربات تلگرام")
             tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": rmsg[:190], "show_alert": True})
             return
+
         if data.startswith("pay_reject:"):
             if admin_chat and chat_id != admin_chat:
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⛔ فقط مدیر مجاز است.", "show_alert": True})
                 return
-            ADMIN_REJECT_WAIT[chat_id] = int(data.split(":")[1])
-            tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "علت رد را ارسال کنید."})
+            req_id = int(data.split(":")[1])
+            conn = get_db_connection()
+            r_st = conn.cursor().execute("SELECT status FROM payment_requests WHERE id=?", (req_id,)).fetchone()
+            conn.close()
+            if not r_st or r_st[0] != "pending":
+                tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "⚠️ این درخواست قبلاً بسته شده است.", "show_alert": True})
+                return
+            ADMIN_REJECT_WAIT[chat_id] = req_id
+            tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id, "text": "لطفاً علت رد را بنویسید."})
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "text": f"📝 لطفاً علت رد درخواست شماره #{req_id} را ارسال کنید (/cancel برای انصراف):"})
             return
+
         tg_api_request("answerCallbackQuery", data={"callback_query_id": cq_id})
+        if data.startswith("list_servers"):
+            conn = get_db_connection()
+            c = conn.cursor()
+            if admin_chat and chat_id == admin_chat:
+                rows = c.execute("SELECT id, ip, name, is_suspended, traffic_usage, traffic_limit, COALESCE(billing_type, 'monthly') FROM servers WHERE active=1 ORDER BY id DESC LIMIT 15").fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT s.id, s.ip, s.name, s.is_suspended, s.traffic_usage, s.traffic_limit, COALESCE(s.billing_type, 'monthly') FROM servers s "
+                    "JOIN user_servers us ON s.id = us.server_id JOIN users u ON us.user_id = u.id "
+                    "WHERE u.telegram_chat_id=? AND s.active=1 ORDER BY s.id DESC LIMIT 15",
+                    (chat_id,),
+                ).fetchall()
+            conn.close()
+            if not rows:
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "text": "⚠️ هیچ سروری برای حساب شما ثبت نشده است."})
+                return
+            lines = ["🖥️ <b>لیست سرورهای فعال:</b>\n"]
+            for r in rows:
+                st_lbl = "🔴 مسدود" if r[3] else "🟢 آنلاین"
+                lim_s = "نامحدود" if r[6] == "hourly" else f"{r[5] or 0:g} GiB"
+                lines.append(f"• <b>{html.escape(str(r[2]))}</b> (<code>{html.escape(str(r[1]))}</code>) — {st_lbl} | مصرف: <code>{(r[4] or 0):.1f} / {lim_s}</code>")
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "HTML"})
         return
+
     if "message" in upd:
         msg = upd["message"]
-        chat_id, text = str(msg.get("chat", {}).get("id", "")), (msg.get("text") or "").strip()
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        text = (msg.get("text") or "").strip()
         if not text:
             return
+
+        if text.startswith(("/set-pogroup", "/set_pogroup")):
+            if msg.get("chat", {}).get("type", "") not in ("group", "supergroup"):
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": "⚠️ این دستور را داخل گروه پشتیبانی ارسال کنید."})
+                return
+            sender_id = msg.get("from", {}).get("id")
+            is_grp_admin = bool(admin_chat and str(sender_id) == str(admin_chat))
+            if not is_grp_admin and sender_id:
+                is_grp_admin = (tg_api_request("getChatMember", data={"chat_id": chat_id, "user_id": sender_id}).get("result") or {}).get("status", "") in ("creator", "administrator")
+            if not is_grp_admin:
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": "⛔ فقط مدیر گروه مجاز به ثبت گروه پشتیبانی است."})
+                return
+            set_system_setting("support_group_chat_id", chat_id)
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": f"✅ این گروه با شناسه <code>{html.escape(chat_id)}</code> به عنوان گروه پشتیبانی چت آنلاین و هشدار تیکت‌های باز ثبت شد.", "parse_mode": "HTML"})
+            return
+
+        if text.startswith("/chatid"):
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": f"🆔 شناسه عددی این چت: <code>{html.escape(chat_id)}</code>", "parse_mode": "HTML"})
+            return
+
+        reply_to = msg.get("reply_to_message")
+        # /ban command via Reply to Live Chat message
+        if reply_to and not msg.get("from", {}).get("is_bot", False) and re.match(r"^/ban(?:@\w+)?(?:\s|$)", text):
+            sender_id = msg.get("from", {}).get("id")
+            is_adm_ok = bool(admin_chat and str(sender_id) == str(admin_chat))
+            if not is_adm_ok and sender_id:
+                is_adm_ok = (tg_api_request("getChatMember", data={"chat_id": chat_id, "user_id": sender_id}).get("result") or {}).get("status", "") in ("creator", "administrator")
+            if not is_adm_ok:
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": "⛔ دسترسی غیرمجاز."})
+                return
+            replied_tg_id = reply_to.get("message_id")
+            replied_text = reply_to.get("text") or reply_to.get("caption") or ""
+            sess_id = None
+            target_ip = ""
+            conn = get_db_connection()
+            c = conn.cursor()
+            if replied_tg_id:
+                r_row = c.execute("SELECT session_id FROM live_chat_messages WHERE tg_message_id=? LIMIT 1", (int(replied_tg_id),)).fetchone()
+                if r_row:
+                    sess_id = r_row[0]
+            if not sess_id:
+                m_chat = re.search(r"\[#CHAT-(\d+)\]", replied_text)
+                if m_chat:
+                    sess_id = int(m_chat.group(1))
+            if sess_id:
+                ip_row = c.execute("SELECT visitor_ip FROM live_chat_sessions WHERE id=? LIMIT 1", (sess_id,)).fetchone()
+                if ip_row and ip_row[0]:
+                    target_ip = str(ip_row[0]).strip()
+            conn.close()
+            if not target_ip:
+                m_ip = re.search(r"IP:\s*([0-9a-fA-F:\.]+)", replied_text)
+                if m_ip:
+                    target_ip = m_ip.group(1).strip()
+            if not target_ip:
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": "⚠️ آدرس IP برای مسدودسازی یافت نشد."})
+                return
+            adm_name = f"{msg.get('from', {}).get('first_name', '')} {msg.get('from', {}).get('last_name', '')}".strip() or "Telegram Admin"
+            ok_ban, ban_msg = ban_ip_on_server(target_ip, reason=re.sub(r"^/ban(?:@\w+)?\s*", "", text) or f"مسدودشده از چت #CHAT-{sess_id or '?'}", banned_by=adm_name)
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": f"{'🚫' if ok_ban else '⚠️'} {ban_msg}"})
+            return
+
+        if not msg.get("from", {}).get("is_bot", False) and re.match(r"^/unban(?:@\w+)?\s+", text):
+            sender_id = msg.get("from", {}).get("id")
+            is_adm_ok = bool(admin_chat and str(sender_id) == str(admin_chat))
+            if not is_adm_ok and sender_id:
+                is_adm_ok = (tg_api_request("getChatMember", data={"chat_id": chat_id, "user_id": sender_id}).get("result") or {}).get("status", "") in ("creator", "administrator")
+            if not is_adm_ok:
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": "⛔ دسترسی غیرمجاز."})
+                return
+            ok_ub, ub_msg = unban_ip_on_server(re.sub(r"^/unban(?:@\w+)?\s+", "", text).split()[0])
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": f"{'✅' if ok_ub else '⚠️'} {ub_msg}"})
+            return
+
+        # Support Group Reply -> Deliver directly to Web Live Chat visitor!
+        if reply_to and not msg.get("from", {}).get("is_bot", False) and not text.startswith("/"):
+            replied_tg_id = reply_to.get("message_id")
+            sess_id = None
+            conn = get_db_connection()
+            c = conn.cursor()
+            if replied_tg_id:
+                r_row = c.execute("SELECT session_id FROM live_chat_messages WHERE tg_message_id=? LIMIT 1", (int(replied_tg_id),)).fetchone()
+                if r_row:
+                    sess_id = r_row[0]
+            if not sess_id:
+                m_chat = re.search(r"\[#CHAT-(\d+)\]", reply_to.get("text") or reply_to.get("caption") or "")
+                if m_chat:
+                    sess_id = int(m_chat.group(1))
+            if sess_id:
+                adm_name = f"{msg.get('from', {}).get('first_name', '')} {msg.get('from', {}).get('last_name', '')}".strip() or "پشتیبانی آیرون کور کلود"
+                now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute(
+                    "INSERT INTO live_chat_messages (session_id, sender, sender_name, message_text, tg_message_id, created_at) VALUES (?, 'admin', ?, ?, ?, ?)",
+                    (sess_id, adm_name, text, msg.get("message_id"), now_iso),
+                )
+                c.execute("UPDATE live_chat_sessions SET updated_at=? WHERE id=?", (now_iso, sess_id))
+                conn.commit()
+                conn.close()
+                tg_api_request("sendMessage", data={"chat_id": chat_id, "reply_to_message_id": msg.get("message_id"), "text": f"✅ پاسخ شما در چت آنلاین سایت برای مشتری (#CHAT-{sess_id}) ارسال شد."})
+                return
+            conn.close()
+
+        if text == "/cancel" and chat_id in ADMIN_REJECT_WAIT:
+            ADMIN_REJECT_WAIT.pop(chat_id, None)
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "text": "✅ عملیات رد درخواست لغو شد."})
+            return
+
         if chat_id in ADMIN_REJECT_WAIT and not text.startswith("/"):
             req_id = ADMIN_REJECT_WAIT.pop(chat_id)
-            _, rmsg = decide_payment_request(req_id, "reject", "ربات تلگرام", reject_reason=text)
-            tg_api_request("sendMessage", data={"chat_id": chat_id, "text": rmsg})
-        elif text.startswith("/start"):
-            tg_api_request("sendMessage", data={"chat_id": chat_id, "text": f"✨ به ربات آیرون کور کلود خوش آمدید!\n🆔 چت آیدی شما: `{chat_id}`", "parse_mode": "Markdown"})
+            ok, rmsg = decide_payment_request(req_id, "reject", "ربات تلگرام", reject_reason=text)
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "text": f"{'✅' if ok else '⚠️'} {rmsg}"})
+            return
 
+        if text.startswith("/start"):
+            first_name = msg.get("from", {}).get("first_name", "کاربر")
+            username = msg.get("from", {}).get("username", "")
+            conn = get_db_connection()
+            conn.cursor().execute("INSERT OR IGNORE INTO telegram_users (chat_id, first_name, username) VALUES (?, ?, ?)", (chat_id, first_name, username))
+            conn.commit()
+            conn.close()
+            kb = {"inline_keyboard": [[{"text": "🖥️ مشاهده سرورها و مصرف حجم", "callback_data": "list_servers_1"}]]}
+            welcome = (
+                f"✨ سلام <b>{html.escape(first_name)}</b> عزیز، به ربات رسمی <b>آیرون کور کلود (IronCore Cloud)</b> خوش آمدید!\n\n"
+                f"🆔 چت آیدی شما: <code>{html.escape(chat_id)}</code>\n"
+                "می‌توانید این شناسه را در بخش پروفایل پنل وب وارد کنید."
+            )
+            if admin_chat and chat_id == admin_chat:
+                welcome += "\n\n👑 <b>دسترسی مدیریت فعال است.</b>"
+            tg_api_request("sendMessage", data={"chat_id": chat_id, "text": welcome, "parse_mode": "HTML", "reply_markup": json.dumps(kb)})
 
 def telegram_dynamic_poller():
     offset = 0

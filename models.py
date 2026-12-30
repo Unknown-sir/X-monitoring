@@ -175,6 +175,7 @@ class SystemSetting(Base):
     key = Column(String(100), primary_key=True)
     value = Column(Text, nullable=True)
     updated_at = Column(String(64), nullable=True)
+    stale_24h_notified_at = Column(String(64), nullable=True)
 
 
 class PaymentRequest(Base):
