@@ -6,15 +6,8 @@
 
 ## 🚀 One-Command Permanent Production Installation (Ubuntu / Debian)
 
-Run this command as `root` on your server to install IronCore Cloud to `/opt/cloudcube`, configure a permanent **`systemd` service (`cloudcube`)** that runs 24/7 and auto-starts on boot, and register the global `cloudcube-update` command:
-
 ```bash
 git clone https://github.com/Unknown-sir/X-monitoring.git /opt/cloudcube && cd /opt/cloudcube && sudo bash install.sh
-```
-
-Or if you already extracted the project directory on your server:
-```bash
-sudo bash install.sh
 ```
 
 Once finished, the panel runs permanently on port **5000** (`http://YOUR_SERVER_IP:5000`).
@@ -23,7 +16,7 @@ Once finished, the panel runs permanently on port **5000** (`http://YOUR_SERVER_
 
 ## 🔄 One-Command GitHub Update
 
-To pull the latest updates from GitHub without overwriting your `.env`, `database.db`, or uploaded receipts, run:
+To pull the latest updates from GitHub without overwriting your `.env`, `database.db`, or uploaded receipts:
 
 ```bash
 cloudcube-update
@@ -39,3 +32,10 @@ cloudcube-update
 | `cloudcube logs` | Stream live application & Telegram bot logs |
 | `cloudcube restart` | Restart the permanent service |
 | `cloudcube-update` | Pull latest code from GitHub, install deps & restart |
+
+---
+
+## ✅ Recent Fixes & Hourly Billing Update
+- Hourly VPS servers now have **no traffic cap (`traffic_limit = 0`)**; traffic is metered and billed dynamically from the customer's wallet along with hourly base usage.
+- If a customer's wallet balance reaches **0 or negative**, network access (`vNIC`) is suspended across **all** of that user's active servers until the wallet is recharged above 0 (then automatically restored).
+- Fixed `renew_vps_action` coupon `NameError`, wired coupons into `recharge_traffic_action` and receipt approval, fixed `hypervisor_adapter.py` method bindings, fixed `upgrade_vps_page` seasonal tariff lookup, fixed `tickets.html` CAPTCHA script placement and `all_users` passing, fixed `user_ip_service.html` dynamic pricing, unified console access checks, replaced hardcoded owner username checks with `OWNER_USERNAME`, converted state-changing admin routes to `POST`, and synced `models.py` with `init_db()`.

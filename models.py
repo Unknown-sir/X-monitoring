@@ -1,7 +1,38 @@
-from sqlalchemy import Column, Integer, String, Float, Text, Boolean, DateTime, ForeignKey
-from sqlalchemy.orm import Mapped, mapped_column, relationship
 from datetime import datetime
+from sqlalchemy import Column, Integer, String, Float, Text, Boolean, DateTime, ForeignKey, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from db import Base
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    password: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(String(32), default="user")
+    telegram_chat_id: Mapped[str] = mapped_column(String(64), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    wallet_balance: Mapped[int] = mapped_column(Integer, default=0)
+    permissions: Mapped[str] = mapped_column(Text, nullable=True)
+    full_name: Mapped[str] = mapped_column(String(150), nullable=True)
+    phone_number: Mapped[str] = mapped_column(String(32), nullable=True)
+    national_id: Mapped[str] = mapped_column(String(16), nullable=True)
+    kyc_status: Mapped[str] = mapped_column(String(32), default="unverified")
+    kyc_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    kyc_reject_reason: Mapped[str] = mapped_column(Text, nullable=True)
+    kyc_submitted_at: Mapped[str] = mapped_column(String(64), nullable=True)
+    gender: Mapped[str] = mapped_column(String(16), nullable=True)
+    is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
+    ban_reason: Mapped[str] = mapped_column(Text, nullable=True)
+    banned_at: Mapped[str] = mapped_column(String(64), nullable=True)
+
+
+class UserServer(Base):
+    __tablename__ = "user_servers"
+    __table_args__ = (UniqueConstraint("user_id", "server_id", name="uq_user_server"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"))
+    server_id: Mapped[int] = mapped_column(Integer, ForeignKey("servers.id", ondelete="CASCADE"))
 
 
 class EsxiHost(Base):
@@ -15,6 +46,13 @@ class EsxiHost(Base):
     default_datastore: Mapped[str] = mapped_column(String(128), default="datastore1")
     default_network: Mapped[str] = mapped_column(String(128), default="VM Network")
     template_vmdk: Mapped[str] = mapped_column(String(256), nullable=True)
+    total_cpu_cores: Mapped[int] = mapped_column(Integer, default=0)
+    total_ram_gb: Mapped[int] = mapped_column(Integer, default=0)
+    total_disk_gb: Mapped[int] = mapped_column(Integer, default=0)
+    reserved_cpu_cores: Mapped[int] = mapped_column(Integer, default=0)
+    reserved_ram_gb: Mapped[int] = mapped_column(Integer, default=0)
+    reserved_disk_gb: Mapped[int] = mapped_column(Integer, default=0)
+    sales_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     servers: Mapped[list["Server"]] = relationship(back_populates="esxi_host")
@@ -31,6 +69,9 @@ class VpsPlan(Base):
     disk_gb: Mapped[int] = mapped_column(Integer, default=20)
     traffic_gib: Mapped[float] = mapped_column(Float, default=1000.0)
     price_toman: Mapped[int] = mapped_column(Integer, default=1190000)
+    promo_price_toman: Mapped[int] = mapped_column(Integer, nullable=True)
+    promo_label: Mapped[str] = mapped_column(String(120), nullable=True)
+    promo_active: Mapped[bool] = mapped_column(Boolean, default=False)
     badge: Mapped[str] = mapped_column(String(64), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
@@ -45,6 +86,8 @@ class IpPool(Base):
     ipv6_gateway: Mapped[str] = mapped_column(String(128), nullable=True)
     mac_address: Mapped[str] = mapped_column(String(32), nullable=True)
     is_allocated: Mapped[bool] = mapped_column(Boolean, default=False)
+    ip_status: Mapped[str] = mapped_column(String(32), default="free")
+    quarantine_reason: Mapped[str] = mapped_column(String(255), nullable=True)
     server_id: Mapped[int] = mapped_column(Integer, ForeignKey("servers.id", ondelete="SET NULL"), nullable=True)
     notes: Mapped[str] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -69,6 +112,7 @@ class Server(Base):
     vmid: Mapped[int] = mapped_column(Integer, nullable=True)
     vm_name: Mapped[str] = mapped_column(String(120), nullable=True)
     is_suspended: Mapped[bool] = mapped_column(Boolean, default=False)
+    suspend_reason: Mapped[str] = mapped_column(String(32), nullable=True)
     netmask: Mapped[str] = mapped_column(String(32), default="24")
     gateway: Mapped[str] = mapped_column(String(64), nullable=True)
     ipv6: Mapped[str] = mapped_column(String(128), nullable=True)
@@ -79,6 +123,22 @@ class Server(Base):
     cpus: Mapped[int] = mapped_column(Integer, default=2)
     ram_mb: Mapped[int] = mapped_column(Integer, default=2048)
     disk_gb: Mapped[int] = mapped_column(Integer, default=20)
+    provisioning_status: Mapped[str] = mapped_column(String(32), default="ready")
+    power_state: Mapped[str] = mapped_column(String(16), default="on")
+    post_expiry_notified: Mapped[bool] = mapped_column(Boolean, default=False)
+    billing_type: Mapped[str] = mapped_column(String(32), default="monthly")
+    hourly_rate_toman: Mapped[int] = mapped_column(Integer, default=0)
+    last_billed_at: Mapped[str] = mapped_column(String(64), nullable=True)
+    last_billed_traffic_gib: Mapped[float] = mapped_column(Float, default=0.0)
+    test_expires_at: Mapped[str] = mapped_column(String(64), nullable=True)
+    min_delete_until: Mapped[str] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[str] = mapped_column(String(64), nullable=True)
+    expiry_warned_at: Mapped[str] = mapped_column(String(64), nullable=True)
+    monthly_price: Mapped[int] = mapped_column(Integer, default=0)
+    os_name: Mapped[str] = mapped_column(String(120), default="Ubuntu 22.04 LTS")
+    template_vmdk: Mapped[str] = mapped_column(String(500), nullable=True)
+    last_esxi_rx_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    last_esxi_tx_bytes: Mapped[int] = mapped_column(Integer, default=0)
 
     esxi_host: Mapped["EsxiHost"] = relationship(back_populates="servers")
     samples: Mapped[list["TrafficSample"]] = relationship(back_populates="server", cascade="all,delete-orphan")
@@ -143,9 +203,9 @@ class WebTicket(Base):
     subject = Column(String(255), nullable=False)
     message = Column(Text, nullable=False)
     admin_reply = Column(Text, nullable=True)
-    status = Column(String(32), nullable=False, default="open")  # open, pending, answered, closed
-    department = Column(String(50), nullable=False, default="technical")  # technical, sales, billing, management
-    priority = Column(String(32), nullable=False, default="medium")  # low, medium, high, urgent
+    status = Column(String(32), nullable=False, default="open")
+    department = Column(String(50), nullable=False, default="technical")
+    priority = Column(String(32), nullable=False, default="medium")
     server_id = Column(Integer, nullable=True)
     internal_note = Column(Text, nullable=True)
     created_at = Column(String(64), nullable=False)
@@ -157,12 +217,13 @@ class TicketMessage(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     ticket_id = Column(Integer, nullable=False, index=True)
-    sender_role = Column(String(32), nullable=False, default="user")  # user, admin
+    sender_role = Column(String(32), nullable=False, default="user")
     sender_name = Column(String(150), nullable=False)
     sender_badge = Column(String(100), nullable=True)
     message = Column(Text, nullable=False)
     attachment_filename = Column(String(255), nullable=True)
     created_at = Column(String(64), nullable=False)
+
 
 class OsTemplate(Base):
     __tablename__ = "os_templates"
@@ -173,3 +234,89 @@ class OsTemplate(Base):
     vmdk_path = Column(String(500), nullable=False)
     os_family = Column(String(50), nullable=False, default="ubuntu")
     active = Column(Boolean, nullable=False, default=True)
+
+
+class Coupon(Base):
+    __tablename__ = "coupons"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    code = Column(String(64), unique=True, nullable=False)
+    discount_type = Column(String(32), nullable=False, default="percent")
+    discount_value = Column(Integer, nullable=False, default=10)
+    scope = Column(String(32), nullable=False, default="server")
+    max_uses = Column(Integer, nullable=False, default=10)
+    used_count = Column(Integer, nullable=False, default=0)
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(String(64), nullable=True)
+
+
+class License(Base):
+    __tablename__ = "licenses"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    license_key = Column(String(120), unique=True, nullable=False)
+    expiry_date = Column(String(32), nullable=False)
+    trial_active = Column(Boolean, nullable=False, default=False)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    code_hash = Column(String(128), nullable=False)
+    expires_at = Column(Float, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    used = Column(Boolean, nullable=False, default=False)
+    created_at = Column(String(64), nullable=True)
+
+
+class PasswordResetRequest(Base):
+    __tablename__ = "password_reset_requests"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    username = Column(String(120), nullable=False)
+    new_password_hash = Column(Text, nullable=False)
+    contact_info = Column(String(255), nullable=True)
+    request_ip = Column(String(64), nullable=True)
+    tracking_code = Column(String(64), unique=True, nullable=True)
+    status = Column(String(32), nullable=False, default="pending")
+    decided_by = Column(String(120), nullable=True)
+    decided_at = Column(String(64), nullable=True)
+    created_at = Column(String(64), nullable=True)
+
+
+class LiveChatSession(Base):
+    __tablename__ = "live_chat_sessions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    session_token = Column(String(128), unique=True, nullable=False)
+    user_id = Column(Integer, nullable=True)
+    visitor_name = Column(String(120), nullable=False)
+    visitor_contact = Column(String(120), nullable=True)
+    visitor_ip = Column(String(64), nullable=True)
+    created_at = Column(String(64), nullable=False)
+    updated_at = Column(String(64), nullable=False)
+
+
+class LiveChatMessage(Base):
+    __tablename__ = "live_chat_messages"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    session_id = Column(Integer, nullable=False, index=True)
+    sender = Column(String(32), nullable=False, default="user")
+    sender_name = Column(String(120), nullable=True)
+    message_text = Column(Text, nullable=False)
+    tg_message_id = Column(Integer, nullable=True)
+    created_at = Column(String(64), nullable=False)
+
+
+class BannedIp(Base):
+    __tablename__ = "banned_ips"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ip = Column(String(64), unique=True, nullable=False)
+    reason = Column(Text, nullable=True)
+    banned_by = Column(String(120), nullable=True)
+    created_at = Column(String(64), nullable=False)

@@ -43,11 +43,16 @@ class HypervisorAdapter(ABC):
         """Returns (ok, rx_bytes, tx_bytes, message) directly from the hypervisor."""
 
     @abstractmethod
-    def get_host_resources(self) -> Dict[str, Any]:
+    def get_host_resources(self, datastore: str = "datastore1") -> Dict[str, Any]:
         """Returns hypervisor CPU, RAM, storage, and VM inventory telemetry."""
 
     @abstractmethod
-    def delete_vm(self, vmid: int) -> Tuple[bool, str]:
+    def delete_vm(
+        self,
+        vmid: Optional[int],
+        vm_name: str = "",
+        datastore: str = "datastore1",
+    ) -> Tuple[bool, str]:
         """Permanently powers off and removes a VM from the hypervisor."""
 
 
@@ -73,16 +78,35 @@ class EsxiSshAdapter(HypervisorAdapter):
         return esxi_manager.power_vm(self.host, self.port, self.username, self.password, vmid, normalized)
 
     def set_vnic_connection(self, vmid: int, connected: bool) -> Tuple[bool, str]:
-        return esxi_manager.set_vnic_connection(self.host, self.port, self.username, self.password, vmid, connected=connected)
+        ok = esxi_manager.set_vnic_connection(
+            self.host, self.port, self.username, self.password, vmid, connected=connected
+        )
+        if isinstance(ok, tuple):
+            return ok
+        return bool(ok), ("Connected" if connected else "Disconnected") if ok else "Failed to update vNIC state"
 
     def get_vm_network_stats(self, vm_name: str) -> Tuple[bool, int, int, str]:
-        return esxi_manager.get_vm_network_stats_on_esxi(self.host, self.port, self.username, self.password, vm_name)
+        return esxi_manager.get_vm_network_stats_on_esxi(
+            self.host, self.port, self.username, self.password, vm_name
+        )
 
-    def get_host_resources(self) -> Dict[str, Any]:
-        return esxi_manager.get_host_resources(self.host, self.port, self.username, self.password)
+    def get_host_resources(self, datastore: str = "datastore1") -> Dict[str, Any]:
+        ok, data = esxi_manager.get_esxi_host_capacity(
+            self.host, self.port, self.username, self.password, datastore=datastore
+        )
+        result = dict(data) if isinstance(data, dict) else {"raw": data}
+        result["ok"] = bool(ok)
+        return result
 
-    def delete_vm(self, vmid: int) -> Tuple[bool, str]:
-        return esxi_manager.delete_vm(self.host, self.port, self.username, self.password, vmid)
+    def delete_vm(
+        self,
+        vmid: Optional[int],
+        vm_name: str = "",
+        datastore: str = "datastore1",
+    ) -> Tuple[bool, str]:
+        return esxi_manager.delete_vm_from_esxi(
+            self.host, self.port, self.username, self.password, vmid, vm_name, datastore
+        )
 
 
 class ProxmoxAdapter(HypervisorAdapter):
@@ -140,11 +164,16 @@ class ProxmoxAdapter(HypervisorAdapter):
         self._not_ready("get_vm_network_stats")
         return False, 0, 0, "Not implemented"
 
-    def get_host_resources(self) -> Dict[str, Any]:
+    def get_host_resources(self, datastore: str = "datastore1") -> Dict[str, Any]:
         self._not_ready("get_host_resources")
         return {}
 
-    def delete_vm(self, vmid: int) -> Tuple[bool, str]:
+    def delete_vm(
+        self,
+        vmid: Optional[int],
+        vm_name: str = "",
+        datastore: str = "datastore1",
+    ) -> Tuple[bool, str]:
         self._not_ready("delete_vm")
         return False, "Not implemented"
 

@@ -1,203 +1,24 @@
 {% extends "base.html" %}
-{% block title %}اکانتینگ، کاربران و سطح دسترسی | آیرون کور کلود{% endblock %}
+{% block title %}مدیریت کاربران{% endblock %}
 {% block content %}
-<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4 anim-fade-up">
-    <div>
-        <h1 class="fw-extrabold mb-1 d-flex align-items-center gap-2" style="font-size: 1.35rem;">
-            <i class="fas fa-user-shield text-primary"></i>
-            <span>اکانتینگ، مدیریت کاربران و تعیین سطح دسترسی</span>
-        </h1>
-        <span class="small text-muted">
-            ساخت و ویرایش اکانت پشتیبان فنی، بخش فروش، ادمین و مشتری به همراه فعال/غیرفعال کردن تک‌تک بخش‌های پنل برای هر کاربر
-        </span>
+<div class="d-flex justify-content-between mb-4"><h1 class="fw-extrabold m-0">اکانتینگ و مدیریت کاربران</h1><a href="{{ url_for('add_user_page') }}" class="btn btn-primary rounded-pill">ساخت کاربر</a></div>
+{% for user in users %}
+{% set uid=user[0] %}{% set uname=user[1] %}{% set urole=user[2] %}{% set utg=user[3] %}{% set uact=user[4] %}{% set uwal=user[5]|default(0) %}{% set uperms=user[6] %}
+<div class="card p-4 mb-3">
+  <form id="tgU_{{ uid }}" method="POST" action="{{ url_for('toggle_user', user_id=uid) }}" class="d-none"></form>
+  <form id="dlU_{{ uid }}" method="POST" action="{{ url_for('delete_user', user_id=uid) }}" class="d-none"></form>
+  <form method="POST" action="{{ url_for('manage_users') }}">
+    <input type="hidden" name="edit_user_id" value="{{ uid }}"><input type="hidden" name="has_perm_matrix" value="1">
+    <div class="row g-2 align-items-end mb-3">
+      <div class="col-md-2"><label class="form-label small">نام کاربری</label><input type="text" name="username" value="{{ uname }}" class="form-control form-control-sm font-mono" required></div>
+      <div class="col-md-2"><label class="form-label small">نقش</label><select name="role" class="form-select form-select-sm"><option value="user" {% if urole=='user' %}selected{% endif %}>User</option><option value="support" {% if urole=='support' %}selected{% endif %}>Support</option><option value="sales" {% if urole=='sales' %}selected{% endif %}>Sales</option><option value="admin" {% if urole=='admin' %}selected{% endif %}>Admin</option></select></div>
+      <div class="col-md-2"><label class="form-label small">کیف پول (ت)</label><input type="number" name="wallet_balance" value="{{ uwal }}" class="form-control form-control-sm font-mono text-gold"></div>
+      <div class="col-md-2"><label class="form-label small">رمز جدید</label><input type="password" name="password" class="form-control form-control-sm"></div>
+      <div class="col-md-2"><label class="form-label small">تلگرام</label><input type="text" name="telegram_chat_id" value="{{ utg or '' }}" class="form-control form-control-sm font-mono"></div>
+      <div class="col-md-2 d-flex gap-1"><button type="submit" class="btn btn-sm btn-primary">ذخیره</button><button type="submit" form="tgU_{{ uid }}" class="btn btn-sm btn-outline-warning">{{ 'غیرفعال' if uact else 'فعال' }}</button><button type="submit" form="dlU_{{ uid }}" class="btn btn-sm btn-outline-danger">حذف</button></div>
     </div>
-    <div class="d-flex flex-wrap gap-2">
-        <a href="{{ url_for('add_user_page') }}" class="btn btn-primary rounded-pill px-4">
-            <i class="fas fa-user-plus"></i>
-            <span>ساخت کاربر / پشتیبان / فروش جدید</span>
-        </a>
-        {% if has_perm('assign_server') %}
-        <a href="{{ url_for('assign_server_page') }}" class="btn btn-outline-info rounded-pill px-3">
-            <i class="fas fa-link"></i>
-            <span>اتصال سرور به کاربر</span>
-        </a>
-        {% endif %}
-    </div>
+    <div class="cc-perm-grid">{% for mk, ml, mg in panel_modules %}<label class="cc-perm-item"><input type="checkbox" name="perms" value="{{ mk }}" {% if mk in uperms %}checked{% endif %}><span>{{ ml }}</span></label>{% endfor %}</div>
+  </form>
 </div>
-
-{% if pending_pw_resets %}
-<div class="card border border-warning border-opacity-50 p-4 mb-4 anim-fade-up">
-    <h5 class="fw-bold text-warning mb-3 d-flex align-items-center gap-2">
-        <i class="fas fa-key"></i>
-        <span>درخواست‌های فراموشی رمز عبور در انتظار تایید ({{ pending_pw_resets|length }})</span>
-    </h5>
-    <div class="table-responsive">
-        <table class="table table-dark table-sm align-middle mb-0">
-            <thead class="small text-muted">
-                <tr>
-                    <th>کد پیگیری</th>
-                    <th>نام کاربری</th>
-                    <th>اطلاعات احراز هویت کاربر</th>
-                    <th>IP</th>
-                    <th>زمان ثبت</th>
-                    <th class="text-end">اقدام</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for pr in pending_pw_resets %}
-                <tr>
-                    <td class="font-mono text-warning fw-bold">{{ pr[4] }}</td>
-                    <td class="font-mono fw-bold">{{ pr[1] }}</td>
-                    <td class="small">{{ pr[2] }}</td>
-                    <td class="small font-mono text-muted">{{ pr[3] }}</td>
-                    <td class="small text-muted" style="direction:ltr;">{{ pr[5] }}</td>
-                    <td class="text-end">
-                        <div class="d-inline-flex gap-2">
-                            <form method="POST" action="{{ url_for('manage_users') }}" class="d-inline">
-                                <input type="hidden" name="pwreset_req_id" value="{{ pr[0] }}">
-                                <input type="hidden" name="pwreset_action" value="approve">
-                                <button type="submit" class="btn btn-sm btn-success rounded-pill px-3" onclick="return confirm('تغییر رمز عبور کاربر {{ pr[1] }} تایید و فعال شود؟')">
-                                    <i class="fas fa-check me-1"></i> تایید و فعال‌سازی
-                                </button>
-                            </form>
-                            <form method="POST" action="{{ url_for('manage_users') }}" class="d-inline">
-                                <input type="hidden" name="pwreset_req_id" value="{{ pr[0] }}">
-                                <input type="hidden" name="pwreset_action" value="reject">
-                                <button type="submit" class="btn btn-sm btn-outline-danger rounded-pill px-3">
-                                    <i class="fas fa-times me-1"></i> رد
-                                </button>
-                            </form>
-                        </div>
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
-</div>
-{% endif %}
-
-<div class="row g-4 anim-fade-up">
-    {% for user in users %}
-    {% set u_id = user[0] %}
-    {% set u_name = user[1] %}
-    {% set u_role = user[2] %}
-    {% set u_tg = user[3] %}
-    {% set u_active = user[4] %}
-    {% set u_wallet = user[5]|default(0) %}
-    {% set u_perms = user[6] %}
-
-    <div class="col-12">
-        <div class="card p-4">
-            <form method="POST" action="{{ url_for('manage_users') }}">
-                <input type="hidden" name="edit_user_id" value="{{ u_id }}">
-                <input type="hidden" name="has_perm_matrix" value="1">
-
-                <!-- Top Row: User Info + Role + Wallet + Save/Toggle Actions -->
-                <div class="d-flex justify-content-between align-items-center flex-wrap gap-3 pb-3 mb-3 border-bottom">
-                    <div class="d-flex align-items-center gap-3">
-                        <span class="stat-icon bg-primary-subtle">
-                            <i class="fas {% if u_role in ['admin', 'owner'] %}fa-crown{% elif u_role == 'support' %}fa-headset{% elif u_role == 'sales' %}fa-briefcase{% else %}fa-user{% endif %}"></i>
-                        </span>
-                        <div>
-                            <div class="d-flex align-items-center gap-2">
-                                <strong class="font-mono" style="font-size: 1.1rem;">{{ u_name }}</strong>
-                                <span class="badge {% if u_role == 'admin' %}bg-purple{% elif u_role == 'support' %}bg-info-subtle{% elif u_role == 'sales' %}bg-warning-subtle{% else %}bg-primary-subtle{% endif %}">
-                                    {{ role_labels_fa.get(u_role, u_role) }}
-                                </span>
-                                {% if u_active %}
-                                    <span class="badge bg-success-subtle">فعال</span>
-                                {% else %}
-                                    <span class="badge bg-danger-subtle">مسدود</span>
-                                {% endif %}
-                            </div>
-                            <div class="small text-muted mt-1">
-                                تعداد بخش‌های فعال برای این کاربر: <strong class="text-gold font-mono">{{ u_perms|length }}</strong> از {{ panel_modules|length }} بخش
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="d-flex flex-wrap gap-2">
-                        <button type="submit" class="btn btn-sm btn-primary rounded-pill px-4">
-                            <i class="fas fa-floppy-disk"></i> ذخیره مشخصات و سطح دسترسی
-                        </button>
-                        <a href="{{ url_for('toggle_user', user_id=u_id) }}" class="btn btn-sm btn-outline-warning rounded-pill">
-                            <i class="fas fa-power-off"></i> {% if u_active %}غیرفعال کردن اکانت{% else %}فعال کردن اکانت{% endif %}
-                        </a>
-                        <a href="{{ url_for('delete_user', user_id=u_id) }}" class="btn btn-sm btn-outline-danger rounded-pill" onclick="return confirm('کاربر {{ u_name }} حذف شود؟')">
-                            <i class="fas fa-trash"></i>
-                        </a>
-                    </div>
-                </div>
-
-                <!-- Credentials & Role Fields -->
-                <div class="row g-3 mb-3">
-                    <div class="col-12 col-md-3">
-                        <label class="form-label">نام کاربری</label>
-                        <input type="text" name="username" value="{{ u_name }}" class="form-control form-control-sm font-mono" required>
-                    </div>
-                    <div class="col-12 col-md-3">
-                        <label class="form-label">نقش (با تغییر نقش، پیش‌فرض اعمال می‌شود)</label>
-                        <select name="role" class="form-select form-select-sm" onchange="applyUserPreset({{ u_id }}, this.value)">
-                            <option value="user" {% if u_role == 'user' %}selected{% endif %}>👤 مشتری عادی (User)</option>
-                            <option value="support" {% if u_role == 'support' %}selected{% endif %}>👨‍💻 پشتیبان فنی (Support)</option>
-                            <option value="sales" {% if u_role == 'sales' %}selected{% endif %}>💼 بخش فروش و مالی (Sales)</option>
-                            <option value="admin" {% if u_role == 'admin' %}selected{% endif %}>👑 مدیر کل (Admin)</option>
-                        </select>
-                    </div>
-                    <div class="col-12 col-md-2">
-                        <label class="form-label">کیف پول (تومان)</label>
-                        <input type="number" name="wallet_balance" value="{{ u_wallet }}" class="form-control form-control-sm font-mono text-gold">
-                    </div>
-                    <div class="col-12 col-md-2">
-                        <label class="form-label">رمز عبور جدید</label>
-                        <input type="password" name="password" placeholder="بدون تغییر" class="form-control form-control-sm font-mono">
-                    </div>
-                    <div class="col-12 col-md-2">
-                        <label class="form-label">چت‌آیدی تلگرام</label>
-                        <input type="text" name="telegram_chat_id" value="{{ u_tg or '' }}" class="form-control form-control-sm font-mono">
-                    </div>
-                </div>
-
-                <!-- 17-Module Checkboxes for This User -->
-                <div class="p-3 rounded" style="background: rgba(10, 10, 24, 0.45); border: 1px solid var(--border-subtle);">
-                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
-                        <span class="small fw-bold text-gold">
-                            <i class="fas fa-key me-1"></i> بخش‌های مجاز و قابل مشاهده برای «{{ u_name }}» (هر گزینه غیرفعال از منو و پنل این کاربر حذف می‌شود):
-                        </span>
-                        <div class="d-flex gap-1">
-                            <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size: 0.74rem;" onclick="setAllUserPerms({{ u_id }}, true)">فعال کردن همه</button>
-                            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size: 0.74rem;" onclick="setAllUserPerms({{ u_id }}, false)">غیرفعال کردن همه</button>
-                        </div>
-                    </div>
-
-                    <div class="cc-perm-grid" id="permGrid_{{ u_id }}">
-                        {% for m_key, m_label, m_group in panel_modules %}
-                        <label class="cc-perm-item {% if m_group == 'staff' %}staff-mod{% else %}client-mod{% endif %}">
-                            <input type="checkbox" name="perms" value="{{ m_key }}" class="u-perm-{{ u_id }}" {% if m_key in u_perms %}checked{% endif %}>
-                            <span>{{ m_label }}</span>
-                        </label>
-                        {% endfor %}
-                    </div>
-                </div>
-            </form>
-        </div>
-    </div>
-    {% endfor %}
-</div>
-
-<script>
-const ROLE_PRESETS = {{ role_presets_json|safe }};
-function applyUserPreset(uid, role) {
-    const allowed = new Set(ROLE_PRESETS[role] || []);
-    document.querySelectorAll(".u-perm-" + uid).forEach(function(cb) {
-        cb.checked = allowed.has(cb.value);
-    });
-}
-function setAllUserPerms(uid, state) {
-    document.querySelectorAll(".u-perm-" + uid).forEach(function(cb) {
-        cb.checked = state;
-    });
-}
-</script>
+{% endfor %}
 {% endblock %}
